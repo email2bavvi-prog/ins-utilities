@@ -4,20 +4,27 @@
 
 | | |
 |---|---|
-| Version | 3.0 (one GEPA instance per field with a shared evaluation broker, stepped screen, no holdout, all records in MongoDB) |
+| Version | 4.0 (final) |
 | Status | Ready for planning. Items marked **[Open]** must be resolved before they are built. |
-| Scope | Design time (portal, preparation, validation, optimizer) and how it uses the runtime extraction agent |
+| Scope | Design time: portal, document preparation, ground-truth validation, optimizer (Part 1 and Part 3), real testing (Part 2), triage, approval, and freeze |
 | Out of scope | Internals of the extraction agent (black box) |
 
 ### How to read this document
 
-Every statement carries one of these labels when it matters:
+Every statement that matters carries one of these labels:
 
 - **[Decided]** The product owner stated it. Build it as written.
 - **[Proposed]** It came out of design discussion. It is the default. Build it, but keep it easy to change.
 - **[Open]** Not decided. Do not guess. Build around it behind an interface, or stop and ask.
 
-Section 20 lists implementation choices that are intentionally left to you, the builder.
+Section 21 lists the choices that are intentionally left to you, the builder.
+
+### What changed in version 4.0
+
+- The optimizer **never calls the extraction agent**. It tests prompts with its own **in-built tester** (an LLM call over the prepared markdown). [Decided]
+- The work is split into **three parts**: Part 1 optimizes, Part 2 is real testing by the user, Part 3 repairs prompts for failures that the user found. [Decided]
+- A **triage** step between Part 2 and Part 3 makes sure that only real prompt problems reach the optimizer. [Decided]
+- The Evaluation Broker, the clone-and-trigger round trip, and Kafka are **removed from the optimizer**. Kafka is used only by the real tests in Part 2. [Decided]
 
 ---
 
@@ -28,22 +35,23 @@ Section 20 lists implementation choices that are intentionally left to you, the 
 3. Scope: goals, non-goals, anti-goals
 4. Constraints and decision log
 5. The E2E story (plain language)
-6. System overview and component map
-7. Component contracts (inbound and outbound calls)
-8. Technical flow, phase by phase
-9. The extraction round trip (reusable building block)
+6. System overview and component maps
+7. Component contracts
+8. Flow, phase by phase
+9. The in-built tester
 10. GEPA strategy
-11. Configuration (`.env`)
-12. Identifiers and correlation
-13. Kafka specification
-14. Data stores
-15. State machines
-16. Failure handling
-17. Observability
-18. Preflight check and canary
-19. Acceptance scenarios
-20. Left to the builder
-21. Open questions
+11. Real testing path (Part 2)
+12. Triage
+13. Prompt versions and approval
+14. Configuration (`.env`)
+15. Data stores
+16. State machines
+17. Failure handling
+18. Observability
+19. Preflight check
+20. Acceptance scenarios
+21. Left to the builder
+22. Open questions
 
 ---
 
@@ -53,77 +61,83 @@ Onboarding a new **line of business (LOB)** into submission extraction depends o
 
 The business users who know the LOB best (which documents arrive, what each field means, what the correct values are) cannot do this work themselves, because prompt tuning needs engineering skills.
 
-Two more problems make it harder:
+Three more problems make it harder:
 
-- **Submissions are large and varied.** A typical submission has several attachments: broker email, ACORD application, loss runs, financial statements, and others. Training data for one LOB is typically about **100 submissions**. It is not practical to send all of it to an LLM at once.
+- **Submissions are large and varied.** A typical submission has several attachments: broker email, ACORD application, loss runs, financial statements, and others. Training data for one LOB is N submissions (typically about 100).
 - **Document conversion is expensive.** Converting documents to markdown with Azure Document Intelligence (ADI) costs money per page. Repeating it on every tuning iteration multiplies that cost.
+- **Testing through the real extraction agent is slow and expensive.** It runs classification, ADI, chunking, and LLM calls for every submission. Running it on every candidate prompt would make optimization slow and costly.
 
 ## 2. Goal and success criteria
 
-**Goal [Decided]:** A business user onboards a new LOB end to end through a self-service portal, **without an engineer hand-tuning extraction prompts**. When the prompts reach the accuracy threshold, they are **frozen** and used by the runtime extraction agent for **QA testing**.
+**Goal [Decided]:** A business user onboards a new LOB end to end through a self-service portal, **without an engineer hand-tuning extraction prompts**. The optimizer produces prompts that reach the accuracy threshold. The user verifies them with real extraction runs, sends real prompt failures back for repair, and freezes the prompts when satisfied.
 
-**Success criteria**
+**Design principle [Decided]:** reach the threshold as **fast** and as **cheaply** as possible. When two designs give the same accuracy, choose the one with fewer LLM calls, fewer uncached tokens, and less wall-clock time.
 
 | # | Criterion | Measure |
 |---|---|---|
-| S1 | Every field reaches the threshold | Accuracy ≥ **95% per field on all N training submissions** (N varies by LOB) [Decided, configurable] |
+| S1 | Every field reaches the threshold in Part 1 | ≥ **95% per field on all N submissions**, measured by the in-built tester [Decided target, configurable] |
 | S2 | No engineer needed in the normal path | A business user goes from empty workspace to frozen prompts without engineering help |
-| S3 | ADI runs once per document for the optimizer | 0 ADI calls by the optimizer after preparation |
-| S4 | Scores are reproducible | Each field's reported score comes from one final run of its best prompt on all N submissions, with no cached answers. Business users test the prompts separately. [Decided] |
-| S5 | Production is untouched | No call from any design-time component reaches a production resource |
-| S6 | Full traceability | Every score traces back to run, iteration, submission, output JSON, and ground-truth value |
-| S7 | **Fast** | Every step that can run in parallel does. Wall-clock time per iteration is dominated by extraction rounds, not by optimizer overhead. |
-| S8 | **Low cost** | No repeated ADI work. No extraction run whose result is already known. Reflection and validation LLM calls reuse cached prompt prefixes. Cache hit rate is measured per run. |
-
-**Design principle [Decided]:** the optimizer must reach the threshold (for example, 95% per field) as **fast** and as **cheaply** as possible. When two designs give the same accuracy, choose the one with fewer extraction runs, fewer uncached LLM tokens, and less wall-clock time.
+| S3 | ADI runs once per document | 0 ADI calls by the optimizer or the tester |
+| S4 | The optimizer is self-contained | 0 extraction-agent calls and 0 Kafka messages from the optimizer [Decided] |
+| S5 | Real behaviour is verified by the user | Every approved prompt version has at least one user-selected real test before freeze [Proposed] |
+| S6 | Repairs do not break what works | A Part 3 result breaks no field-and-submission pair that passed with the approved prompt (in-built tester, all N) [Decided] |
+| S7 | Production is untouched | No call from any design-time component reaches a production resource |
+| S8 | Full traceability | Every score traces back to prompt version, run, submission, answer, and ground-truth value |
+| S9 | Fast | Every step that can run in parallel does |
+| S10 | Low cost | Cached prompt prefixes for every tester, reflection, and validation call. Cache hit rate measured per run. |
 
 ## 3. Scope: goals, non-goals, anti-goals
 
 **Goals**
 - Self-service LOB setup: workspace, metadata, document types, fields. [Decided]
-- Ground truth capture and AI-assisted validation, with human override. [Decided]
-- Knowledge node per field. [Decided]
-- Automatic per-field prompt optimization across all submissions, using GEPA. [Decided]
-- Freeze of prompts for QA. [Decided]
+- Ground-truth capture and AI-assisted validation, with human override. [Decided]
+- A knowledge node per field. [Decided]
+- Part 1: automatic per-field prompt optimization with GEPA and the in-built tester, until 95% per field on all N. [Decided]
+- Part 2: user approval and user-selected real tests through the extraction agent. [Decided]
+- Triage of real-test failures. [Decided]
+- Part 3: repair of real prompt problems, with a regression check on all N. [Decided]
+- Freeze of approved prompts. [Decided]
 
 **Non-goals**
-- Changing the extraction agent, including its chunking, classification, or ADI usage. [Decided]
+- Changing the extraction agent, including its classification, chunking, or ADI usage. [Decided]
+- Fixing classification or chunking problems. Triage routes them to the extraction agent's owners. [Decided]
 - Optimizing classification prompts. [Proposed]
-- Automatic promotion to production. Freezing makes prompts available to QA only. A production release follows the normal release process. [Proposed]
+- Automatic promotion to production. [Proposed]
 
 **Anti-goals (a failure, even if everything "works")**
-- Candidate prompts are visible to QA or to other non-prod users while a run is in progress. [Proposed]
-- A reported score that was not measured on all N submissions with the final prompt. [Decided]
-- Any optimizer output (prompt versions, reflections, scores, state) that exists only on local disk. [Decided]
-- Any optimizer message, write, or read touches production Kafka, MongoDB, or Blob. [Proposed]
-- Documents are silently truncated or chunked inside the optimizer. [Decided: full markdown is the default]
+- The optimizer calls the extraction agent or publishes to Kafka. [Decided]
+- A classification or chunking failure is sent to the optimizer as a prompt problem. [Decided]
+- A Part 3 repair fixes the reported failures but silently breaks cases that passed before. [Decided]
+- Unapproved prompts reach a real test or the runtime prompt store. [Proposed]
+- Any optimizer output (prompt versions, reflections, scores, GEPA state) exists only on local disk. [Decided]
+- Documents are silently truncated or chunked inside the optimizer. [Decided]
 
 ## 4. Constraints and decision log
 
 | ID | Constraint / decision | Status |
 |---|---|---|
-| C1 | The extraction agent is a **black box**. No code change. It runs submissions in parallel. | Decided |
+| C1 | The extraction agent is a **black box**. No code change. | Decided |
 | C2 | The extraction agent works at **submission level**: one trigger gives one JSON with all field values. | Decided |
 | C3 | The extraction agent reads **one prompt per field** from MongoDB at runtime. | Decided |
-| C4 | The extraction agent finds documents in Blob by **submission ID**. | Decided |
+| C4 | The extraction agent returns, for each field, the **extracted value and its reasoning**. | Decided |
 | C5 | Raw documents are in **Azure Blob Storage**. | Decided |
-| C6 | Messaging is **Confluent Kafka** with **Schema Registry**. | Decided |
+| C6 | Messaging is **Confluent Kafka** with **Schema Registry**. Used only for real tests (Part 2). | Decided |
 | C7 | In production, the **intake service** triggers the extraction agent through Kafka. | Decided |
-| C8 | The **optimizer** triggers the extraction agent through its **own** Kafka topic, separate from intake. | Decided |
-| C9 | The optimizer runs **only in non-prod**. | Decided |
-| C10 | ADI is called **once per document**, at preparation time. The optimizer reuses the markdown in every iteration. | Decided |
-| C11 | The optimizer uses the **entire markdown** of each document by default. No chunking. Excerpt mode is available with a flag. | Decided |
-| C12 | Training data is N submissions per LOB. N varies (100 is a typical example). | Decided |
-| C13 | GEPA evaluates **minibatches** (subsets) per iteration, not all submissions. | Decided |
-| C14 | Optimization is **per field**: one GEPA instance per field, running in parallel. | Decided |
-| C15 | In each minibatch, all fields are evaluated **in parallel** in the same extraction run, and the submissions run in parallel. | Decided |
-| C16 | Reflection and validation LLM calls use **Azure OpenAI (GPT-5.4)**. | Decided |
-| C17 | All optimizer and validation LLM calls must be designed for **prompt caching**. The submission markdown is the main content to cache. | Decided |
-| C18 | GEPA's built-in mechanisms are used as they are. Project code lives only in GEPA's extension points: adapter, acceptance criterion, stop callbacks, callbacks. | Decided |
-| C19 | **No holdout.** All N submissions are used for training, and the 95% target is measured on all N. Business users test separately. | Decided |
-| C20 | Accepted candidates pass a **stepped screen** at 25%, 50%, 75%, and 100% of N before they count. | Decided |
-| C21 | **All** optimizer and GEPA output is persisted in MongoDB. Nothing is kept on local disk. | Decided |
-| D1 | Non-prod extraction topology: one shared deployment, or a separate GEPA deployment | **Open** (Option B is assumed, see 6.3) |
+| C8 | ADI is called **once per document**, at preparation time. Everything else reuses the markdown. | Decided |
+| C9 | The optimizer uses the **entire markdown** of each document by default. No chunking. Excerpt mode is available with a flag. | Decided |
+| C10 | Training data is N submissions per LOB. N varies (100 is a typical example). | Decided |
+| C11 | **No holdout.** All N submissions are used for optimization, and 95% is measured on all N. | Decided |
+| C12 | **One GEPA instance per field**, running in parallel. | Decided |
+| C13 | GEPA's built-in mechanisms are used as they are. Project code lives only in GEPA's extension points: adapter, acceptance criterion, stop callbacks, callbacks (and a batch sampler in Part 3). | Decided |
+| C14 | The optimizer **never calls the extraction agent**. It tests with its **in-built tester**. | Decided |
+| C15 | Real tests (Part 2) run only on **user-selected** submissions. | Decided |
+| C16 | **Triage** rules out classification and chunking problems before anything reaches Part 3. | Decided |
+| C17 | Part 3 **regression** runs on all N with the in-built tester, through GEPA. | Decided |
+| C18 | Accepted candidates pass a **stepped screen** at 25%, 50%, 75%, and 100% of N. | Decided |
+| C19 | Reflection, tester, and validation calls use **Azure OpenAI (GPT-5.4)**, designed for **prompt caching**. | Decided |
+| C20 | **All** optimizer and GEPA output is persisted in **MongoDB**. Nothing is kept on local disk. | Decided |
+| C21 | Optimization and testing run **only in non-prod**. | Decided |
+| D1 | Non-prod topology for real tests: a dedicated onboarding extraction instance, or the shared non-prod instance | **Open** (dedicated instance assumed, see 11.1) |
 
 ## 5. The E2E story (plain language)
 
@@ -131,38 +145,38 @@ Two more problems make it harder:
 
 1. **She creates a workspace** for the LOB and enters its metadata: LOB, region, and others.
 2. **She describes the documents** this LOB receives (broker email, ACORD 125/127, loss runs, financials), each with a short hint on how to recognize it.
-3. **She describes the fields** to extract (`effective_date`, `insured_name`, `fleet_size`, …), each with a type, the documents it comes from, and a short hint.
+3. **She describes the fields** to extract (`effective_date`, `insured_name`, …), each with a type, the documents it comes from, and a short hint.
 4. **She uploads about 100 past submissions** and types the correct value for each field. In the background, every document is converted to markdown **once**.
-5. **A validation agent double-checks her answers.** It flags values that look wrong. She corrects or confirms them. The agent also writes a short **knowledge node** per field, which explains where and how the field is usually found.
-6. **The portal runs a preflight check**: are all answers validated, is every document converted, does every field have enough examples? When it passes, the **Optimize** button becomes active.
-7. **She clicks Optimize.** The optimizer works field by field. It runs small batches of submissions through the real extraction agent, looks at the mistakes together with the full document text, rewrites each field's prompt, and keeps the changes that help.
-8. **She watches progress** per field in the portal: current score, best score, and status.
-9. **At the end**, each field's best prompt is run once more on all of her submissions. Fields at 95% or above show as **met**. Her team then tests the prompts separately.
-10. **She freezes the prompts.** They become a new, versioned prompt set that the QA team uses through the normal intake flow.
+5. **A validation agent double-checks her answers.** She confirms or corrects the flagged ones. The agent writes a **knowledge node** per field: where and how the field is usually found.
+6. **She clicks Optimize (Part 1).** For each field, GEPA writes and rewrites the prompt. Every version is tested by the optimizer's own LLM on all her submissions, using the prepared markdown. It stops when each field is right on at least 95% of them. No extraction agent is involved, so this is fast and cheap.
+7. **She reviews and approves the prompts (Part 2).** She picks a handful of submissions and runs the **real extraction agent** on them. For each field she sees the value and the agent's reasoning.
+8. **Triage.** Two answers are wrong. For one, the agent never saw the loss run, because it was classified as a financial statement. That's a classification problem and goes to the agent's owners. For the other, the agent read the right ACORD page but picked the quote date instead of the effective date. That's a **prompt problem**.
+9. **Part 3.** The optimizer gets the prompt problem with the agent's answer and reasoning. GEPA repairs the `effective_date` prompt, and checks it on all 100 submissions so that nothing that passed before breaks.
+10. **She reviews the repaired prompt, approves it, and runs another real test.** It passes. She **freezes** the prompts.
 
 No engineer touched a prompt.
-
-## 6. System overview and component map
+## 6. System overview and component maps
 
 ### 6.1 Components
 
 | Component | Type | Role | Env |
 |---|---|---|---|
-| **Portal** | Web app + API | Business-user UI. Workspace setup, ground truth, validation review, Optimize, progress, freeze. | Non-prod |
+| **Portal** | Web app + API | Business-user UI: workspace setup, ground truth, validation review, Optimize, approval, real-test selection, triage, repair requests, freeze | Non-prod |
 | **Preparation Service** | Worker | Converts uploaded documents to markdown with ADI, once. Writes the document manifest. | Non-prod |
 | **Validation Agent** | Worker + LLM | Validates ground truth. Generates knowledge nodes. | Non-prod |
-| **Optimizer Service** | Worker + LLM | Runs one GEPA instance per field, in parallel, with the Evaluation Broker and the Reflection Gateway. Persists everything to MongoDB. | Non-prod only |
-| **Evaluation Broker** | Part of the Optimizer Service | Merges extraction requests from all fields' GEPA instances into one trigger per submission. Owns the evaluation cache. | Non-prod only |
-| **Reflection Gateway** | Part of the Optimizer Service | Sends every reflection call to Azure OpenAI. Builds the shared prefix once per minibatch, assigns cache keys and shards, warms the cache. | Non-prod only |
-| **Extraction Agent (GEPA instance)** | Existing service, black box | Consumes triggers, extracts all fields of a submission, writes one JSON. | Non-prod |
-| **Blob Event Bridge** | Azure Function | Turns `BlobCreated` events for output JSON into Kafka messages. | Non-prod |
-| **Azure Document Intelligence (ADI)** | Azure service | Document to markdown. | Non-prod |
-| **Reflection LLM** | LLM endpoint | Reads failures and writes improved prompts. | Non-prod |
-| **Intake Service** | Existing service | Production trigger path. Shown for context only. | Prod / non-prod |
+| **Optimizer Service** | Worker + LLM | Part 1 and Part 3. Runs one GEPA instance per field, in parallel. Contains the **In-built Tester** and the **Reflection Gateway**. Talks only to MongoDB, Blob (read), and Azure OpenAI. | Non-prod only |
+| ↳ **In-built Tester** | Part of the Optimizer | Extracts one field from one submission's markdown with a candidate prompt, through one LLM call. Mirrors the extraction agent as closely as possible (Section 9). | Non-prod only |
+| ↳ **Reflection Gateway** | Part of the Optimizer | Sends every reflection call to Azure OpenAI. Builds shared prefixes, assigns cache keys, runs warm-ups. | Non-prod only |
+| **Real Test Runner** | Part of the Portal backend | Part 2. Writes the approved prompts to the onboarding prompt store, triggers the extraction agent through Kafka for user-selected submissions, and collects results. | Non-prod |
+| **Extraction Agent (onboarding instance)** | Existing service, black box | Consumes triggers, extracts all fields of a submission, writes one JSON with values and reasoning | Non-prod |
+| **Blob Event Bridge** | Azure Function | Turns `BlobCreated` events for real-test output JSON into Kafka messages | Non-prod |
+| **Azure Document Intelligence (ADI)** | Azure service | Document to markdown | Non-prod |
+| **Azure OpenAI (GPT-5.4)** | LLM endpoint | Tester, reflection, and validation calls | Non-prod |
+| **Intake Service** | Existing service | Production trigger path. Context only. | Prod / non-prod |
 
-### 6.2 Component map (who calls whom)
+### 6.2 Component maps (who calls whom)
 
-Edge labels are the step numbers in Section 8 and Section 9. The map is split in two: design time (before a run) and the optimizer loop (during a run).
+Edge labels are the step numbers in Section 8.
 
 **Map 1: Design time (Phases A and B)**
 
@@ -191,68 +205,83 @@ flowchart TB
     VA -->|B4 verdicts, knowledge nodes| MDB
 ```
 
-**Map 2: Optimizer loop (Phases C, D, E and the round trip R)**
+**Map 2: Optimizer (Part 1 and Part 3). No extraction agent, no Kafka.**
 
 ```mermaid
 flowchart TB
     P[Portal]
-    OPT[Optimizer Service - GEPA per field, Broker, Reflection Gateway]
-    RLLM[Reflection LLM]
-    MDB[(MongoDB)]
-    WS[(Blob - workspaces)]
-    GIN[(Blob - gepa-input)]
-    GOUT[(Blob - gepa-output)]
-    T1[[Kafka - gepa.extraction.requests]]
-    EXT[Extraction Agent - GEPA instance - black box]
-    EG[Event Grid]
-    FN[Bridge Function]
-    T2[[Kafka - gepa.extraction.completed]]
-    T3[[Kafka - completed.dlq]]
+    subgraph OPT[Optimizer Service]
+        direction TB
+        subgraph GI[One GEPA instance per field - in parallel]
+            direction LR
+            G1[effective_date]
+            G2[insured_name]
+            GN[field N]
+        end
+        T[In-built Tester]
+        RG[Reflection Gateway]
+    end
+    MDB[(MongoDB - inputs, prompt versions, all run records)]
+    BLOB[(Blob - prepared markdown)]
+    AOAI[Azure OpenAI GPT-5.4]
 
-    P -->|C1 start run, get status| OPT
-    OPT -->|C2 read inputs, D2 D7 write prompts, D11 save state| MDB
-    WS -->|C4 markdown, read once| OPT
-    OPT -->|D6 reflect per field| RLLM
-    OPT -->|R1 copy raw to clone IDs| GIN
-    OPT -->|R2 triggers| T1
-    T1 -->|R3 consume| EXT
-    GIN -->|R4 raw docs| EXT
-    MDB -->|R4 field prompts| EXT
-    EXT -->|R4 output JSON| GOUT
-    GOUT -->|R5 BlobCreated| EG
-    EG -->|R5| FN
-    FN -->|R6 completion| T2
-    T2 -->|R6 consume| OPT
-    GOUT -->|R7 read JSON| OPT
-    OPT -->|R8 bad events| T3
+    P -->|C1 start Part 1, F1 start Part 3| OPT
+    MDB -->|C2, F2 GT, knowledge nodes, prompts, triage cases| OPT
+    BLOB -->|C4, F3 markdown, read once per run| OPT
+    GI <-->|evaluate prompt on submissions / answers| T
+    GI <-->|reflect / child prompts| RG
+    T <-->|tester calls| AOAI
+    RG <-->|reflection calls| AOAI
+    OPT -->|every step, C9, F10 results| MDB
 ```
 
-### 6.3 Non-prod extraction topology [Open: D1, Option B assumed]
+**Map 3: Real testing and triage (Part 2). The only place the extraction agent is used.**
 
-The product owner requires that non-prod extraction serves both the intake flow (QA) and the optimizer flow. This spec assumes **Option B**:
+```mermaid
+flowchart TB
+    U([Business user])
+    P[Portal]
+    RTR[Real Test Runner]
+    MDB[(MongoDB)]
+    WS[(Blob - workspaces)]
+    IN[(Blob - onboarding-input)]
+    OUT[(Blob - onboarding-output)]
+    T1[[Kafka - onboarding.extraction.requests]]
+    EXT[Extraction Agent - onboarding instance - black box]
+    EG[Event Grid]
+    FN[Bridge Function]
+    T2[[Kafka - onboarding.extraction.completed]]
 
-| | Regular non-prod instance | GEPA instance |
-|---|---|---|
-| Code | Same image and version as prod | Same image and version as prod |
-| Trigger topic | Intake topic | `gepa.extraction.requests` |
-| Prompt store | Runtime prompt store (frozen prompts) | GEPA prompt store (candidate prompts) |
-| Output container | Regular output | `gepa-output` |
-| Used by | QA, through intake | Optimizer only |
-
-This works only if the topic name, the MongoDB prompt target, and the output container are **configuration** in the extraction agent (Q7). If D1 resolves to Option A (one shared instance), the rules marked "Option A" in Section 16 apply.
+    U -->|D1 approve, D2 select submissions, E1 triage| P
+    P -->|D3 start real test| RTR
+    RTR -->|D4 write approved prompts| MDB
+    WS -->|D5 copy raw docs| IN
+    RTR -->|D6 triggers| T1
+    T1 -->|D7 consume| EXT
+    IN -->|D7 raw docs| EXT
+    MDB -->|D7 prompts| EXT
+    EXT -->|D7 JSON - values and reasoning| OUT
+    OUT -->|D8 BlobCreated| EG
+    EG --> FN
+    FN -->|D8 completion| T2
+    T2 -->|D9 consume| RTR
+    OUT -->|D9 read JSON| RTR
+    RTR -->|D10 results, scores| MDB
+    P -->|E2 triage verdicts, F1 repair request| MDB
+```
 
 ## 7. Component contracts
 
-Each card lists what the component **receives**, what it **calls**, what it **reads and writes**, and what it must **never** do. These cards define the boundaries. Code must not cross them.
+Each card lists what the component **receives**, what it **calls**, what it **reads and writes**, and what it must **never** do. Code must not cross these boundaries.
 
 ### 7.1 Portal
 | | |
 |---|---|
 | **Inbound** | Business user (browser) |
-| **Outbound calls** | Preparation Service (document uploaded), Optimizer Service (start run, cancel run, get status) |
-| **Writes** | Blob: raw documents. MongoDB: workspace, document types, fields, ground truth, overrides, freeze records |
-| **Reads** | MongoDB: everything in the workspace, run status, scores |
-| **Never** | Calls ADI or LLMs directly. Writes prompts to the GEPA prompt store. |
+| **Outbound calls** | Preparation Service (document uploaded), Validation Agent (validate), Optimizer (start Part 1, start Part 3, cancel, status), Real Test Runner (start real test) |
+| **Writes** | Blob: raw documents. MongoDB: workspace, document types, fields, ground truth, overrides, approvals, real-test selections, triage verdicts, repair requests, freeze records |
+| **Reads** | MongoDB: everything in the workspace, run status, scores, prompt versions, real-test results |
+| **Never** | Calls ADI or LLMs directly. Writes prompts into any prompt store except through the Real Test Runner (approved versions) and the freeze. |
 
 ### 7.2 Preparation Service
 | | |
@@ -266,49 +295,61 @@ Each card lists what the component **receives**, what it **calls**, what it **re
 ### 7.3 Validation Agent
 | | |
 |---|---|
-| **Inbound** | Portal or a scheduler: "validate submission" or "validate workspace" |
-| **Outbound calls** | Validation LLM |
+| **Inbound** | Portal: "validate submission" or "validate workspace" |
+| **Outbound calls** | Azure OpenAI (validation) |
 | **Reads** | MongoDB: ground truth, fields, manifest. Blob: markdown |
-| **Writes** | MongoDB: validation result per GT value, knowledge node per field |
+| **Writes** | MongoDB: validation verdict per GT value, knowledge node per field |
 | **Never** | Overwrites a human override. Calls ADI. |
 
-### 7.4 Optimizer Service
+### 7.4 Optimizer Service (with In-built Tester and Reflection Gateway)
 | | |
 |---|---|
-| **Inbound** | Portal: start run, cancel run, get status. Kafka: `gepa.extraction.completed` |
-| **Outbound calls** | Kafka: `gepa.extraction.requests`, `gepa.extraction.completed.dlq`. Reflection LLM |
-| **Reads** | MongoDB: workspace, fields, seed prompts, validated GT, knowledge nodes, manifest. Blob: markdown (once per run), output JSON |
-| **Writes** | MongoDB: GEPA prompt store, and every record in 10.14 (runs, field runs, candidates, reflections, evaluations, broker rounds, stage screens, Pareto snapshots, GEPA state, events). Blob: clone copies of raw documents |
-| **Never** | Calls ADI. Reads raw documents for content. Writes to the runtime prompt store (only the freeze does). Connects to production resources. Keeps any record only on local disk. |
+| **Inbound** | Portal: start Part 1 run, start Part 3 run, cancel, status |
+| **Outbound calls** | Azure OpenAI only (tester and reflection calls) |
+| **Reads** | MongoDB: workspace, fields, seed or approved prompts, final GT, knowledge nodes, manifest, triage cases. Blob: prepared markdown (once per run) |
+| **Writes** | MongoDB: every record in 10.13 (runs, field runs, prompt versions as `DRAFT` or `CANDIDATE`, candidates, tester answers, reflections, screens, Pareto snapshots, GEPA state, events) |
+| **Never** | Calls the extraction agent. Publishes to or consumes from Kafka. Calls ADI. Writes to the onboarding or runtime prompt stores. Keeps any record only on local disk. Connects to production resources. |
 
-### 7.5 Extraction Agent (GEPA instance), black box
+### 7.5 Real Test Runner
 | | |
 |---|---|
-| **Inbound** | Kafka: `gepa.extraction.requests` (intake event schema) |
-| **Outbound calls** | Its own: classification, ADI, LLM calls |
-| **Reads** | Blob: raw documents by submission ID. MongoDB: GEPA prompt store |
-| **Writes** | Blob: one output JSON per submission, to `gepa-output` |
-| **Note** | Treat as a function: `submission_id → output JSON`. Do not depend on anything else it does. |
+| **Inbound** | Portal: start real test (approved prompt version, selected submissions) |
+| **Outbound calls** | Kafka `onboarding.extraction.requests`. Kafka `onboarding.extraction.completed.dlq` (bad events) |
+| **Reads** | MongoDB: approved prompt version, GT. Blob: raw documents, output JSON |
+| **Writes** | MongoDB: onboarding prompt store (approved version only), real-test records, per-field results with value and reasoning. Blob: clone copies of raw documents |
+| **Never** | Writes a prompt version that is not `APPROVED`. Runs on submissions the user did not select. |
 
-### 7.6 Blob Event Bridge (Azure Function)
+### 7.6 Extraction Agent (onboarding instance), black box
 | | |
 |---|---|
-| **Inbound** | Event Grid: `BlobCreated` on `gepa-output`, `*.json` only |
-| **Outbound calls** | Kafka: `gepa.extraction.completed` |
-| **Does** | Parses the clone ID from the blob path. Publishes the completion event. |
+| **Inbound** | Kafka: `onboarding.extraction.requests` (intake event schema) |
+| **Outbound calls** | Its own: classification, ADI, chunking, LLM calls |
+| **Reads** | Blob: raw documents by submission ID. MongoDB: onboarding prompt store |
+| **Writes** | Blob: one output JSON per submission, with every field's value and reasoning |
+| **Note** | Treat as a function: `submission_id → JSON`. Do not depend on anything else it does. |
+
+### 7.7 Blob Event Bridge (Azure Function)
+| | |
+|---|---|
+| **Inbound** | Event Grid: `BlobCreated` on `onboarding-output`, `*.json` only |
+| **Outbound calls** | Kafka: `onboarding.extraction.completed` |
 | **Never** | Reads the JSON content. Decides success or failure. |
 
-## 8. Technical flow, phase by phase
+## 8. Flow, phase by phase
 
-There are five phases. Each step has a **caller**, a **callee**, an **action**, and its **data**.
+Each step has a **caller**, a **callee**, an **action**, and its **data**.
 
 ```mermaid
-flowchart LR
-    A[Phase A - Prepare documents<br/>once per document] --> B[Phase B - Validate GT<br/>and build knowledge]
-    B --> C[Phase C - Run setup<br/>once per run]
-    C --> D[Phase D - One GEPA instance<br/>per field, in parallel]
-    D -->|all fields stopped| E[Phase E - Final confirmation<br/>and freeze]
-    D -->|continue| D
+flowchart TB
+    A[Phase A - Prepare documents<br/>ADI once per document] --> B[Phase B - Validate GT<br/>and build knowledge nodes]
+    B --> C[Phase C - Part 1 Optimize<br/>GEPA per field, in-built tester]
+    C --> D[Phase D - Part 2 Approve<br/>and real test - user selected]
+    D --> E[Phase E - Triage<br/>of real-test failures]
+    E -->|prompt problems| F[Phase F - Part 3 Repair<br/>GEPA, regression on all N]
+    F --> D
+    E -->|classification or chunking| X[Extraction agent owners]
+    E -->|wrong ground truth| B
+    D -->|user satisfied| G[Phase G - Freeze]
 ```
 
 ### Phase A: Prepare documents (design time, once per document)
@@ -362,21 +403,22 @@ sequenceDiagram
 | B5 | User | Portal | Reviews flagged values: confirms, or overrides with a new value | |
 | B6 | Portal | MongoDB | Saves overrides. The GT value becomes `OVERRIDDEN` and final. | |
 
-**Rule:** the optimizer uses only **final** values (`CONFIRMED` or `OVERRIDDEN`). [Proposed]
+**Rule:** the optimizer and the real-test scoring use only **final** values (`CONFIRMED` or `OVERRIDDEN`). [Proposed]
 
-### Phase C: Run setup (once per run)
+### Phase C: Part 1, optimize (in-built tester only)
 
 | Step | Caller | Callee | Action | Data |
 |---|---|---|---|---|
-| C0 | Portal | Optimizer | Preflight check (Section 18). The Optimize button is enabled only when it passes. | |
-| C1 | User → Portal | Optimizer | Start run | workspace ID, field list (default: all) |
-| C2 | Optimizer | MongoDB | Reads fields, seed prompts, final GT, knowledge nodes, and manifest for **all N** submissions | |
-| C3 | Optimizer | MongoDB | Builds and saves the **run manifest** (immutable): the N submission IDs, the stratified **evaluation order**, the screen stage sizes, the configuration, and the GEPA version. **No split.** | 10.3, 10.5 |
-| C4 | Optimizer | Blob | Reads **all markdown once** and caches it in memory for the run | full or excerpt mode per config |
-| C5 | Optimizer | — | Excerpt mode only: pre-computes GT excerpts per field and submission | `OPTIMIZER_USE_FULL_MARKDOWNS=false` |
-| C6 | Optimizer | MongoDB | Writes the seed prompts to the GEPA prompt store. Creates one `field_runs` document per field. | |
-| C7 | Optimizer | Evaluation Broker | **Baseline:** every field's seed prompt on **all N** submissions, in one broker round (N triggers). Results go to the evaluation cache. | purpose `baseline` |
-| C8 | Optimizer | — | Starts **one GEPA instance per field**, in parallel. Each starts with its seed prompt already scored on all N (served from the cache). | 10.1 |
+| C0 | Portal | Optimizer | Preflight check (Section 19). The Optimize button is enabled only when it passes. | |
+| C1 | User → Portal | Optimizer | Start a Part 1 run | workspace ID, field list (default: all) |
+| C2 | Optimizer | MongoDB | Reads fields, seed prompts, final GT, knowledge nodes, and manifest for all N submissions | |
+| C3 | Optimizer | MongoDB | Saves the **run manifest** (immutable): N submission IDs, the stratified **evaluation order**, stage sizes, configuration, GEPA version, tester settings | 10.3, 10.5 |
+| C4 | Optimizer | Blob | Reads **all markdown once** and holds it in memory for the run | full or excerpt mode |
+| C5 | Optimizer | In-built Tester | **Baseline:** every field's seed prompt on all N submissions. Answers go to the evaluation cache. | 9, 10.7 |
+| C6 | Optimizer | — | Starts **one GEPA instance per field**, in parallel. Each seed is already scored on all N (from the cache). | 10.1 |
+| C7 | Each GEPA instance | In-built Tester, Reflection Gateway | The GEPA loop: minibatch, parent answers, reflection, child answers, minibatch gate, stepped screen, native full evaluation (from cache), Pareto update | 10.4–10.6 |
+| C8 | Each GEPA instance | — | Stops when a candidate reaches ≥ `needed` correct on all N, or on plateau or budget | 10.9 |
+| C9 | Optimizer | MongoDB | Writes each field's best prompt as a new **prompt version** with status `DRAFT`, its accuracy on all N, and the run report. Every step before this was already written as it happened. | 13 |
 
 ```mermaid
 sequenceDiagram
@@ -386,97 +428,100 @@ sequenceDiagram
     participant O as Optimizer
     participant M as MongoDB
     participant B as Blob
-    participant BR as Evaluation Broker
+    participant T as In-built Tester
+    participant RG as Reflection Gateway
 
     U->>P: Click Optimize
-    P->>O: Start run (workspace)
-    O->>M: Read fields, seed prompts, final GT, knowledge nodes, manifest
-    O->>O: Build stratified evaluation order and stage sizes (no split)
-    O->>M: Save immutable run manifest, status RUNNING
+    P->>O: Start Part 1 run
+    O->>M: Read fields, seed prompts, GT, knowledge nodes, manifest
+    O->>M: Save run manifest - evaluation order, stages
     O->>B: Read all markdown once
-    O->>O: Cache markdown (excerpts only if flag is false)
-    O->>M: Write seed prompts, create field_runs
-    O->>BR: Baseline - all fields, all N submissions
-    BR-->>O: Seed scores per field on all N
-    O->>O: Start one GEPA instance per field
-    O-->>P: Run started, run ID
+    O->>T: Baseline - seed prompts, all fields, all N
+    T-->>O: Answers, cached
+    par One GEPA instance per field
+        loop Until 95 percent on all N, plateau, or budget
+            O->>T: Parent on minibatch - usually from cache
+            O->>RG: Reflect - misses, reasoning, markdown
+            RG-->>O: Child prompt
+            O->>T: Child on minibatch
+            O->>O: Minibatch gate
+            O->>T: Stepped screen 25, 50, 75, 100 percent
+            O->>M: Candidate, scores, Pareto snapshot, state
+        end
+    end
+    O->>M: Best prompt per field as DRAFT version, report
+    O-->>P: Part 1 complete
 ```
 
-### Phase D: Optimization (one GEPA instance per field, in parallel)
+### Phase D: Part 2, approve and real test (user-selected)
 
-Each field runs its own standard GEPA loop. The steps below happen **inside each instance**, and all instances run at the same time. Every extraction request goes to the shared Evaluation Broker (10.6), which merges requests from all fields. Every step is written to MongoDB (10.14).
-
-| Step | Caller | Callee | Action | GEPA mechanism |
-|---|---|---|---|---|
-| D1 | GEPA instance (field X) | — | Samples a **minibatch** of `OPTIMIZER_MINIBATCH_SIZE` submissions from all N. Same seed in every instance, so the minibatches line up. | Native sampler |
-| D2 | GEPA instance | — | Selects a **parent** from its Pareto frontier | Native Pareto selection |
-| D3 | Adapter | Evaluation Broker | Parent on the minibatch, with traces (usually from the cache) | `adapter.evaluate` |
-| D4 | Adapter | — | Builds the reflection records: misses, expected vs actual, validation notes, and document text | `make_reflective_dataset` |
-| D5 | Adapter | Reflection Gateway → Azure OpenAI GPT-5.4 | Reflection call with the shared prefix (L1 + L2) and this field's tail. Code checks, at most one repair. A version that fails the checks is discarded before any extraction is spent. | `propose_new_texts` |
-| D6 | Adapter | Evaluation Broker | Child on the **same** minibatch | `adapter.evaluate` |
-| D7 | Acceptance criterion | — | **Minibatch gate:** child must beat parent on the minibatch. If not, reject. | `acceptance_criterion` |
-| D8 | Acceptance criterion | Evaluation Broker | **Stepped screen:** stages 25%, 50%, 75%, 100% of N. Only new submissions are triggered at each stage. Reject early if the child falls behind its parent. | `acceptance_criterion` (ours) |
-| D9 | GEPA instance | Evaluation Broker | If accepted: native full evaluation on all N, served **entirely from the cache**. Pareto frontier updated. | Native |
-| D10 | Callbacks | MongoDB | Candidate, scores, stage results, Pareto snapshot, GEPA state, progress event | `callbacks` |
-| D11 | Stop callbacks | — | Field `DONE` when a candidate has ≥ `needed` correct on all N. Also plateau and budget. | `stop_callbacks` |
-
-**Inside the broker** (for every request from D3, D6, D8, D9): cache lookup → merge with other fields' requests → write each field's prompt to the GEPA prompt store → extraction round trip (Section 9), one trigger per submission → split each JSON by field → score → cache → answer.
+| Step | Caller | Callee | Action |
+|---|---|---|---|
+| D1 | User → Portal | MongoDB | Reviews each field's `DRAFT` (or `CANDIDATE`) prompt: text, diff from the previous version, accuracy on all N, misses. **Approves** it. The version becomes `APPROVED`. |
+| D2 | User → Portal | MongoDB | **Selects** the submissions for a real test. They can be any of the N, or new submissions uploaded for testing. |
+| D3 | Portal | Real Test Runner | Starts a real test: approved prompt version per field, selected submission IDs |
+| D4 | Real Test Runner | MongoDB | Writes the approved prompts to the **onboarding prompt store** that the onboarding extraction instance reads |
+| D5 | Real Test Runner | Blob | Copies each selected submission's raw documents to a clone ID (11.4) |
+| D6 | Real Test Runner | Kafka `onboarding.extraction.requests` | One trigger per clone ID |
+| D7 | Extraction Agent | Blob, MongoDB (black box) | Classifies, converts, chunks, extracts every field. Writes one JSON per submission with **value and reasoning** per field. |
+| D8 | Blob → Event Grid → Bridge | Kafka `onboarding.extraction.completed` | Completion event per JSON |
+| D9 | Real Test Runner | Blob | Reads each JSON |
+| D10 | Real Test Runner | MongoDB | Scores each field against the GT (same normalization as the optimizer). Saves value, reasoning, expected value, and pass or fail per field and submission. |
+| D11 | Portal | User | Shows the results. The user reviews them and opens triage for the failures. |
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant GA as GEPA - effective_date
-    participant GB as GEPA - insured_name
-    participant BR as Evaluation Broker
-    participant RT as Extraction round trip
-    participant RG as Reflection Gateway
+    actor U as Business user
+    participant P as Portal
+    participant R as Real Test Runner
     participant M as MongoDB
+    participant B as Blob
+    participant K as Kafka
+    participant X as Extraction Agent
 
-    par Same minibatch in both instances
-        GA->>BR: Parent on minibatch
-        GB->>BR: Parent on minibatch
-    end
-    BR-->>GA: From cache
-    BR-->>GB: From cache
-    par Reflect at the same time
-        GA->>RG: Misses, notes, shared markdown prefix
-        GB->>RG: Misses, notes, shared markdown prefix
-    end
-    RG-->>GA: Child prompt
-    RG-->>GB: Child prompt
-    GA->>BR: Child on minibatch
-    GB->>BR: Child on minibatch
-    BR->>RT: One merged round - 10 triggers, both children
-    RT-->>BR: 10 JSON, both fields each
-    BR-->>GA: effective_date results
-    BR-->>GB: insured_name results
-    Note over GA: Gate passed - stepped screen
-    GA->>BR: Stage 1 - 25 percent of N
-    BR->>RT: Only submissions not yet scored
-    RT-->>BR: JSON
-    BR-->>GA: Stage 1 results
-    Note over GA: Continue to stage 2, 3, 4 or reject early
-    Note over GB: Gate failed - rejected, next iteration
-    GA->>M: Candidate, stage results, Pareto snapshot
-    GB->>M: Rejected candidate
+    U->>P: Approve prompt versions
+    P->>M: Status APPROVED
+    U->>P: Select submissions, start real test
+    P->>R: Real test - approved version, submissions
+    R->>M: Write approved prompts to onboarding prompt store
+    R->>B: Copy raw docs to clone IDs
+    R->>K: One trigger per clone ID
+    K->>X: Consume
+    Note over X: Black box - classify, ADI, chunk, extract
+    X->>B: JSON - value and reasoning per field
+    B-)K: Completion event via Event Grid and bridge
+    K->>R: Consume completion
+    R->>B: Read JSON
+    R->>M: Per-field results - value, reasoning, pass or fail
+    P->>U: Show results
 ```
 
-### Phase E: Final confirmation and freeze
+### Phase E: Triage
 
 | Step | Caller | Callee | Action |
 |---|---|---|---|
-| E1 | Optimizer | — | Waits until every GEPA instance has stopped (`DONE`, `STALLED`, or `BUDGET`) |
-| E2 | Optimizer | MongoDB | Writes each field's **best** prompt (highest score on all N) to the GEPA prompt store |
-| E3 | Optimizer | Evaluation Broker | **Final confirmation:** all fields' best prompts together, on all N, **bypassing the cache** (N triggers). Controlled by `OPTIMIZER_FINAL_CONFIRM`. |
-| E4 | Optimizer | MongoDB | Saves each field's confirmed accuracy on all N. Status `MET` (≥ `needed`) or `BELOW_THRESHOLD`. Run status becomes `COMPLETED`. |
-| E5 | Optimizer | MongoDB | Writes the **run report**: per field, seed vs final prompt diff, score history, candidates tried and their outcomes, the misses that remain, cost, and cache hit rates |
-| E6 | Portal | User | Shows each field's accuracy on all N against the target |
-| E7 | User → Portal | MongoDB | **Freeze:** copies the best prompts to the **runtime prompt store** as a new versioned prompt set, with run ID, scores, approver, and time |
-| E8 | Business users | Intake flow | Test the frozen prompts separately, on their own submissions |
+| E1 | User → Portal | — | Opens each failed field-and-submission pair. Sees the expected value, the agent's value and reasoning, and the submission's documents. |
+| E2 | User → Portal | MongoDB | Records a **verdict** per failure (Section 12): `PROMPT`, `CLASSIFICATION`, `CHUNKING`, `GT_WRONG`, or `OTHER`, with a note |
+| E3 | Portal | MongoDB | Routes each verdict. `PROMPT` → eligible for a repair request. `CLASSIFICATION`, `CHUNKING`, `OTHER` → report for the extraction agent's owners. `GT_WRONG` → ground-truth correction (back to Phase B). |
+| E4 | User → Portal | MongoDB | Creates a **repair request**: the `PROMPT` cases to fix, per field |
 
-If the confirmed score is lower than the score in the loop, the report shows both. The difference shows how stable the extraction agent's answers are.
+### Phase F: Part 3, repair (in-built tester only)
 
-**[Open] Q1:** what happens to fields that are `BELOW_THRESHOLD`: rerun with more GT, accept a lower score, or escalate?
+| Step | Caller | Callee | Action |
+|---|---|---|---|
+| F1 | User → Portal | Optimizer | Starts a Part 3 run for a repair request |
+| F2 | Optimizer | MongoDB | Reads the approved prompt version per affected field, the triaged cases (agent value, reasoning, note), final GT, knowledge nodes, manifest |
+| F3 | Optimizer | Blob | Reads all markdown once |
+| F4 | Optimizer | In-built Tester | **Regression baseline:** the approved prompt on all N. This defines the **protected set**: every submission it gets right. |
+| F5 | Optimizer | In-built Tester | **Reproduce:** the approved prompt on each triaged case. A case the tester also gets wrong is `REPRODUCED`. A case the tester gets right is a **tester gap**. |
+| F6 | Optimizer | — | Starts one GEPA instance per **affected field only**, seeded with its approved prompt. Other fields are untouched. |
+| F7 | Each GEPA instance | In-built Tester, Reflection Gateway | The GEPA loop with repair rules (10.8): minibatches always include reproduced cases. Reflection includes the agent's value and reasoning for every triaged case. |
+| F8 | Acceptance criterion | In-built Tester | A child is accepted only if it fixes more reproduced cases than its parent, breaks **no** protected submission, and keeps the field at ≥ 95% on all N. The stepped screen checks this stage by stage. |
+| F9 | Each GEPA instance | — | Stops when all reproduced cases are fixed with a clean regression, or on plateau or budget |
+| F10 | Optimizer | MongoDB | Writes the result as a new prompt version with status `CANDIDATE`. The report lists cases fixed, cases still failing, tester-gap cases (**"verify in Part 2"**), and the regression result. |
+
+Then back to **Phase D**: the user reviews the candidate, approves it, and runs a real test.
 
 ```mermaid
 sequenceDiagram
@@ -485,134 +530,121 @@ sequenceDiagram
     participant P as Portal
     participant O as Optimizer
     participant M as MongoDB
-    participant BR as Evaluation Broker
+    participant T as In-built Tester
+    participant RG as Reflection Gateway
 
-    O->>O: Wait for all GEPA instances to stop
-    O->>M: Write best prompt per field
-    O->>BR: Confirm - all fields, all N, no cache
-    BR-->>O: Accuracy per field on all N
-    O->>M: Save confirmed scores, status per field, run report
-    P->>U: Show per-field accuracy on all N vs target
-    U->>P: Freeze
-    P->>M: Copy best prompts to runtime prompt store as new version
-    Note over U: Business users test separately
+    U->>P: Send PROMPT cases for repair
+    P->>O: Start Part 3 run
+    O->>M: Approved prompts, triaged cases, GT, knowledge nodes
+    O->>T: Approved prompt on all N - protected set
+    O->>T: Approved prompt on triaged cases
+    T-->>O: Reproduced cases and tester gaps
+    par One GEPA instance per affected field
+        loop Until reproduced cases fixed, plateau, or budget
+            O->>RG: Reflect - misses plus agent value and reasoning
+            RG-->>O: Child prompt
+            O->>T: Child on minibatch with reproduced cases
+            O->>T: Stepped screen - no protected case may break
+            O->>M: Candidate, scores, state
+        end
+    end
+    O->>M: CANDIDATE version and repair report
+    P->>U: Review - fixed, still failing, verify in Part 2
 ```
 
-## 9. The extraction round trip (reusable building block)
-
-Every extraction in Phases C, D, and E uses this **same** procedure. Only the **Evaluation Broker** (10.6) calls it, once per broker round. Build it **once**, as one function: `run_round(run_id, round_id, prompts_by_field, submission_ids) → JSON per submission`. In the steps below, "Optimizer" means the broker inside the Optimizer Service.
+### Phase G: Freeze
 
 | Step | Caller | Callee | Action |
 |---|---|---|---|
-| R1 | Optimizer | Blob | **Clone**: server-side copy of each submission's raw documents to a new clone ID (Section 12) |
-| R2 | Optimizer | Kafka `gepa.extraction.requests` | Publishes one trigger per clone ID (intake event schema, workspace metadata) |
-| R3 | Kafka | Extraction Agent | Agent consumes. Processes submissions **in parallel**. |
-| R4 | Extraction Agent | Blob, MongoDB (black box) | Reads the raw documents and the field prompts. Extracts. Writes one output JSON to `gepa-output`. |
-| R5 | Blob | Event Grid → Bridge | `BlobCreated` (filtered to `gepa-output`, `*.json`) |
-| R6 | Bridge | Kafka `gepa.extraction.completed` | Publishes the completion event, key = clone ID |
-| R7 | Optimizer | Blob | Consumes the event, reads the output JSON |
-| R8 | Optimizer | Kafka DLQ | Sends bad events to `gepa.extraction.completed.dlq` (Section 16) |
-| R9 | Optimizer | — | Returns when all clone IDs have a result, or the timeout is reached. Missing ones are `FAILED`. |
+| G1 | User → Portal | MongoDB | Freezes an `APPROVED` prompt set that has passed at least one real test (S5). Status `FROZEN`. |
+| G2 | Portal | MongoDB | Copies the frozen prompts to the **runtime prompt store** as a new versioned set, with scores, real-test history, approver, and time |
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant O as Optimizer
-    participant B as Blob
-    participant K1 as Kafka requests
-    participant X as Extraction Agent
-    participant EG as Event Grid
-    participant F as Bridge Function
-    participant K2 as Kafka completed
-    participant DLQ as Kafka DLQ
+**[Open] Q1:** what happens to a field that cannot reach 95% in Part 1 within the budget: add ground truth and rerun, accept a lower score, or escalate?
 
-    O->>B: Copy raw docs to clone IDs
-    O->>K1: Publish one trigger per clone ID
-    K1->>X: Consume triggers
-    Note over X: Black box - classify, ADI, prompts, LLM, collect
-    X->>B: Write output JSON per clone ID
-    B-)EG: BlobCreated
-    EG->>F: Event
-    F->>K2: Completion event, key = clone ID
-    K2->>O: Consume
-    O->>B: Read output JSON
-    alt Valid and matches this round
-        O->>O: Store result
-    else Invalid after retries
-        O->>DLQ: Original event and error reason
-    end
-    Note over O: Return when all results are in, or timeout marks the rest FAILED
-```
+## 9. The in-built tester
 
-**Clone copies must be byte-identical** to the originals. Use server-side copy (no download).
+### 9.1 Purpose [Decided]
+
+The in-built tester is how the optimizer scores a prompt without the extraction agent. One tester call = **one field, one submission, one candidate prompt**. It sends the submission's prepared markdown and the field prompt to Azure OpenAI and gets back a value and its reasoning. Code then scores the value against the ground truth.
+
+It is used for every evaluation in Part 1 and Part 3: baselines, minibatches, screens, GEPA's full evaluations, regression, and reproduction of triaged cases.
+
+### 9.2 Mirror the extraction agent [Proposed]
+
+A prompt is only as good as its behaviour in the real agent. The tester must be as close to the agent as possible, so that a 95% in Part 1 is a good predictor of Part 2.
+
+| Aspect | Tester behaviour | Why |
+|---|---|---|
+| Model | Same model family and settings the agent uses for field extraction (`TESTER_LLM_DEPLOYMENT`). Temperature 0, or the agent's setting. | Same reading behaviour |
+| Prompt wrapper | Same instructions and output contract that the agent wraps around a field prompt, as far as they are known (Q20) | The field prompt is read in the same context |
+| Field prompt | Inserted exactly as the agent inserts it | Same wording effect |
+| Documents | The submission's markdown for the field's **source document types** (`OPTIMIZER_TESTER_DOC_SCOPE=source_types`). This mirrors the agent's classification routing. | Same documents in view |
+| Chunking | None. Whole documents. | Triage removes chunking failures, so Part 3 cases are ones where the agent had the right text |
+| Output | Same fields as the agent's output for one field: status, value, and **reasoning** (plus document and quote, if the agent gives them) | Same answer shape. Reasoning feeds reflection. |
+| Normalization and scoring | The same code that the Real Test Runner uses | Part 1 and Part 2 scores mean the same thing |
+
+### 9.3 Prompt layout for caching [Proposed]
+
+| Layer | Content | Shared by |
+|---|---|---|
+| L1 | Tester instructions and output format (the agent wrapper) | Every tester call in the run |
+| L2 | The submission's markdown for the document scope, in a fixed order (document type, then document ID), with a fixed header per document | Every field with the same document scope, and every candidate prompt, on that submission |
+| L3 | Field definition and the **candidate prompt** | One call |
+
+The documents come **before** the field prompt, so every candidate and every field on the same submission reads one cached prefix. If the agent places the field prompt before the documents, keep the agent's wording and contract, but keep this order. Track the effect with the agreement rate (9.5). [Open: Q20]
+
+### 9.4 Answers and scoring [Proposed]
+
+- Status `FOUND` with a value, or `NOT_FOUND`.
+- A field whose GT is empty is correct only with `NOT_FOUND`.
+- Values are normalized by field type (dates, numbers and money, names, lists) before comparison. There is no substring matching.
+- A call that errors is retried once. If it still fails, it counts as a miss and is not cached.
+- Every answer is stored with its reasoning (10.13).
+
+### 9.5 Fidelity tracking: how close is the tester to the agent? [Proposed]
+
+- **Agreement rate.** Every real test (Phase D) also runs the tester with the same approved prompts on the same submissions. This is cheap. For each field: agreement = pairs where the tester and the agent give the same normalized value ÷ pairs tested.
+- **Tester gaps.** Part 3 counts triaged `PROMPT` cases that the tester could not reproduce.
+- If a field's agreement drops below `OPTIMIZER_TESTER_MIN_AGREEMENT` (default 0.9), or tester gaps keep growing, the portal flags that the tester needs to be brought closer to the agent (for example, wrapper or model settings). Both numbers are in every run report.
 
 ## 10. GEPA strategy
 
-### 10.1 Architecture: one GEPA instance per field, one shared evaluation broker [Decided]
+### 10.1 One GEPA instance per field [Decided]
 
-GEPA's own mechanisms are used **as they are**. The project adds code only at GEPA's documented extension points: the **adapter**, the **acceptance criterion**, **stop callbacks**, and **callbacks**. There is no custom optimization loop and no fork of GEPA. [Decided]
-
-- **One `gepa.optimize` instance per field**, all running at the same time. Each has its own minibatch sampling, reflection, acceptance, Pareto frontier, budget, and stop rule. With 2 fields there are 2 instances. [Decided]
-- **One Evaluation Broker per run**, shared by all instances. An adapter never triggers extraction itself. It asks the broker: "score field X with prompt P on these submissions". The broker merges the requests of all instances into **one trigger per submission**. Each trigger produces one JSON with every field, and each field's result goes back to its instance. [Decided]
-
-```mermaid
-flowchart TB
-    subgraph OPT[Optimizer Service]
-        direction TB
-        subgraph GI[One GEPA instance per field - in parallel]
-            direction LR
-            G1[effective_date]
-            G2[insured_name]
-            GN[field N]
-        end
-        BR[Evaluation Broker]
-        RG[Reflection Gateway]
-    end
-    EC[(MongoDB - evaluation cache and all run records)]
-    RT[Extraction round trip - Section 9]
-    RL[Azure OpenAI GPT-5.4]
-
-    GI <-->|evaluate field, prompt, submissions / per-field results| BR
-    GI <-->|reflection calls / child prompts| RG
-    RG <--> RL
-    BR <-->|lookup, store| EC
-    BR <-->|one trigger per submission, all fields' prompts / one JSON per submission| RT
-```
-
-Example (N = 100 submissions, 2 fields, minibatch 10): both instances ask for the same 10 submissions, each with its own prompt. The broker sends **10** triggers, not 20. Each JSON scores both fields.
+- **One `gepa.optimize` instance per field**, all running at the same time, in Part 1 and in Part 3. Each has its own minibatch sampling, reflection, acceptance, Pareto frontier, budget, and stop rule.
+- Because the tester scores one field at a time, the instances are **fully independent**. They share only the markdown in memory, the evaluation cache, the In-built Tester, and the Reflection Gateway, which together enforce the Azure OpenAI rate limits.
+- GEPA's mechanisms are used **as they are**. Project code lives only in GEPA's extension points. There is no custom optimization loop and no fork of GEPA.
 
 ### 10.2 What is native GEPA and what is ours
 
 | Mechanism | Source | Notes |
 |---|---|---|
-| Minibatch sampling from the training set | GEPA native | Same seed and submission list in every instance, so minibatches line up across fields |
-| Parent evaluated on the minibatch, with traces | GEPA native | Usually served from the evaluation cache |
-| Reflection and proposal of a new prompt | GEPA native, through the adapter's `make_reflective_dataset` and `propose_new_texts` | Our reflection input (10.7), code checks, and one repair |
-| Child evaluated on the same minibatch | GEPA native | Through the broker |
-| Accept or reject | GEPA native hook: `acceptance_criterion` | Our **stepped screen** (10.5) runs inside it |
-| Full evaluation of an accepted candidate | GEPA native | Served **entirely from the evaluation cache**, because the screen already scored all N |
-| Pareto frontier per submission, parent selection | GEPA native | `candidate_selection_strategy="pareto"`, instance frontier |
-| Budget and stopping | GEPA native: `max_metric_calls`, `stop_callbacks` | Our threshold, extraction budget, and plateau callbacks (10.9) |
-| Progress and audit records | GEPA native: `callbacks` | Every event goes to MongoDB (10.14) |
-| Merging extraction across fields | **Ours**: Evaluation Broker, below the adapter | GEPA sees an ordinary adapter |
+| Minibatch sampling | GEPA native (Part 1). Custom `batch_sampler` in Part 3 (10.8). | Same seed and submission list in every instance |
+| Parent evaluated on the minibatch | GEPA native, through `adapter.evaluate` | In-built tester. Usually served from the cache. |
+| Reflection and new prompt | GEPA native, through `make_reflective_dataset` and `propose_new_texts` | Our reflection input (10.6), code checks, one repair |
+| Child evaluated on the same minibatch | GEPA native | In-built tester |
+| Accept or reject | GEPA hook: `acceptance_criterion` | Our minibatch gate, stepped screen (10.5), and Part 3 regression rules (10.8) |
+| Full evaluation of an accepted candidate | GEPA native | Served **entirely from the cache**, because the screen already scored all N |
+| Pareto frontier, parent selection | GEPA native | `candidate_selection_strategy="pareto"`, instance frontier |
+| Budget and stopping | GEPA native: `max_metric_calls`, `stop_callbacks` | Our threshold, call budget, and plateau callbacks (10.9) |
+| Records | GEPA native: `callbacks` | Every event to MongoDB (10.13) |
 
-**Builder rule:** if a behaviour can be had from a GEPA parameter or hook, use it. Do not re-implement sampling, Pareto selection, or budgeting. Pin the GEPA version, and confirm at startup that it supports every hook listed here (Q18).
+**Builder rule:** if a behaviour can be had from a GEPA parameter or hook, use it. Do not re-implement sampling, Pareto selection, or budgeting. Pin the GEPA version and confirm at startup that it supports every hook listed here (Q18).
 
 ### 10.3 Data: all N submissions, no split [Decided]
 
-- All N validated submissions are used for training **and** for the 95% measure. N varies by LOB (100 is an example). [Decided]
-- There is no holdout. Business users test the frozen prompts separately. [Decided]
-- In GEPA terms: `trainset = valset = all N`.
-- **Evaluation order.** At run start, the optimizer builds one fixed order of all N submissions. It is **stratified** (broker, document-type mix, field presence spread evenly through the order) and **seeded** (`OPTIMIZER_RANDOM_SEED`). The order is saved in the run manifest. It defines the screen stages (10.5).
-- **Field coverage.** For every field, count the submissions where the field is present. If the count is below `OPTIMIZER_MIN_FIELD_PRESENCE`, the preflight fails for that field. Keep submissions where a field is correctly absent, so prompts are tested for not inventing values.
-- **Target count:** `needed = ceil(OPTIMIZER_TARGET_SCORE × N)`. With N = 100 and 95%, a field needs **95** correct submissions.
+- All N validated submissions are used for optimization **and** for the 95% measure. N varies by LOB. In GEPA terms, `trainset = valset = all N`.
+- There is no holdout. Real behaviour is checked by the user in Part 2.
+- **Evaluation order.** At run start, the optimizer builds one fixed order of all N submissions. It is **stratified** (broker, document-type mix, and field presence spread evenly) and **seeded** (`OPTIMIZER_RANDOM_SEED`). It is saved in the run manifest and defines the screen stages.
+- **Field coverage.** If a field is present in fewer than `OPTIMIZER_MIN_FIELD_PRESENCE` of the N submissions, the preflight fails for that field. Keep submissions where a field is correctly absent, so prompts are tested for not inventing values.
+- **Target count:** `needed = ceil(OPTIMIZER_TARGET_SCORE × N)`. With N = 100 and 95%: **95** correct.
 
 ### 10.4 Minibatch [Proposed]
 
-- Size `OPTIMIZER_MINIBATCH_SIZE` (default **10**), passed to GEPA as `reflection_minibatch_size`. [Decided example]
-- Every instance gets the same submission list and the same sampler seed, so in the same GEPA iteration they draw the **same** minibatch. The broker then sends one trigger per submission for all fields.
-- Instances can drift apart, for example when one skips a round because its minibatch was all correct. Then the broker triggers the **union** of the requested submissions. Extra results go into the cache for later rounds.
-- **[Open] Q13:** uniform sampling (GEPA default), or a custom batch sampler weighted toward current failures.
+- Size `OPTIMIZER_MINIBATCH_SIZE` (default **10**), passed to GEPA as `reflection_minibatch_size`.
+- Part 1: GEPA's default epoch-shuffled sampling over all N. Every submission is seen before any repeats.
+- Part 3: see 10.8.
+- **[Open] Q13:** in Part 1, uniform sampling, or weighted toward current failures.
 
 ### 10.5 Acceptance: minibatch gate, then stepped screen [Decided]
 
@@ -620,65 +652,44 @@ The screen lives **inside** GEPA's `acceptance_criterion`. GEPA calls it after t
 
 **Step 1: minibatch gate (GEPA's standard rule).** The child must score higher than its parent on the same minibatch. If not, reject.
 
-**Step 2: stepped screen.** Stage sizes are fractions of N (`OPTIMIZER_EVAL_STAGES`, default `0.25, 0.5, 0.75, 1.0`).
+**Step 2: stepped screen** at `OPTIMIZER_EVAL_STAGES` (default `0.25, 0.5, 0.75, 1.0`) of N.
 
-| Stage | Size for N = 100 | Size for N = 60 | Size for N = 240 |
+| Stage | N = 100 | N = 60 | N = 240 |
 |---|---|---|---|
 | 1 | 25 | 15 | 60 |
 | 2 | 50 | 30 | 120 |
 | 3 | 75 | 45 | 180 |
 | 4 | 100 | 60 | 240 |
 
-Rules:
-- **Stage size** = `ceil(fraction × N)`, at least `OPTIMIZER_EVAL_MIN_STAGE_SIZE` (default 10). Remove duplicate sizes. If N is at most the minimum stage size, there is one stage: all N.
-- **Nested stages.** Stage *k* is the first *size_k* submissions of the evaluation order. Each stage contains the previous one, so moving to the next stage triggers **only the new submissions**. Reaching 100% costs N in total, not 25 + 50 + 75 + 100.
-- **Cache first.** Submissions already scored for this exact prompt (for example, from the minibatch) are not triggered again.
-- **Compare like with like.** The parent's result on every submission is known, because every candidate in the pool was scored on all N (the seed by the baseline, the others by passing stage 4). At each stage, compare child and parent on **the same** stage set.
+- **Stage size** = `ceil(fraction × N)`, at least `OPTIMIZER_EVAL_MIN_STAGE_SIZE` (default 10). Duplicate sizes are removed. If N is at most the minimum size, there is one stage: all N.
+- **Nested stages.** Stage *k* is the first *size_k* submissions of the evaluation order. Each stage contains the previous one, so the next stage tests **only the new submissions**. Reaching 100% costs N tester calls in total.
+- **Cache first.** Submissions already scored for this exact prompt are not tested again.
+- **Compare like with like.** Every candidate in the pool was scored on all N (the seed by the baseline, the others by passing stage 4), so the parent's result on every submission is known. At each stage, compare child and parent on the **same** set.
 - **Continue** if the child's correct count on the stage set ≥ the parent's correct count on that set, minus `OPTIMIZER_STAGE_TOLERANCE` (default 0).
-- **Early reject (bound):** if the child's misses so far are already more than the parent's misses on all N, reject. It cannot do better than the parent.
-- **Accept** when the child passes the last stage. GEPA then runs its native full evaluation, which is served entirely from the cache, and updates the Pareto frontier.
-- `OPTIMIZER_STAGE_RULE=not_worse` (default) accepts a child that ties the parent on all N, so GEPA's Pareto frontier can keep it if it is best on some submissions. `strictly_better` accepts only a child that beats its parent on all N.
+- **Early reject:** if the child's misses so far already exceed the parent's misses on all N, reject.
+- **Accept** after the last stage. GEPA then runs its native full evaluation (served from the cache) and updates the Pareto frontier.
+- `OPTIMIZER_STAGE_RULE=not_worse` (default) accepts a child that ties its parent on all N, so the Pareto frontier can keep it if it is best on some submissions. `strictly_better` accepts only a child that beats its parent (Q17).
 
-**Cost per proposed child (N = 100):**
-
-| Outcome | Extraction triggers (before cache savings) |
+| Outcome of one child (N = 100) | Tester calls |
 |---|---|
-| Rejected at minibatch | 10 |
+| Rejected at the minibatch gate | 10 |
 | Rejected at stage 1 | about 25 |
 | Rejected at stage 2 or 3 | about 50 or 75 |
 | Accepted | 100 in total |
 
-Native GEPA would spend 100 on **every** child that passes the minibatch gate. The screen spends that only on real improvements.
+### 10.6 Reflection input [Decided: full markdown default, configurable]
 
-### 10.6 Evaluation Broker [Decided mechanism, Proposed details]
-
-**Interface (what an adapter sees):** `evaluate(field, prompt, submission_ids, purpose) → per-submission results for that field`. `purpose` is one of `baseline`, `parent`, `child`, `stage1`…`stage4`, `confirm`.
-
-**One broker round:**
-1. Collect requests from all instances for `OPTIMIZER_BROKER_MERGE_WINDOW_MS` (default 2,000 ms), or until every active instance is waiting.
-2. Look up the cache for every requested (field, prompt hash, submission). Pairs already known are answered at once.
-3. **One prompt per field per round.** The extraction agent reads one prompt record per field (C3). If two requests in the window need **different** prompts for the same field, the later one waits for the next round.
-4. For a field with no request in the round, use its **resting prompt** (its current best, or its frozen prompt if it has stopped). Its results also go into the cache.
-5. Write each field's prompt for the round to the GEPA prompt store.
-6. Run the extraction round trip (Section 9) for the **union** of submissions that still need a result: one trigger per submission.
-7. Split each JSON by field, score each field against the ground truth, write every result to the cache, and answer each waiting request.
-
-**Only one round is in flight at a time.** The extraction agent reads the prompt store while it runs, so a new round must not change the prompts until the current round is complete. Merging requests makes up for this.
-
-**Determinism note.** Reusing a cached result assumes that the same prompt on the same submission gives the same answer. If the extraction agent is noticeably non-deterministic, the final confirmation run (Phase E) shows the gap.
-
-### 10.7 Reflection input [Decided: full markdown default, configurable]
-
-Each reflection call is for **one field**, made by that field's GEPA instance through the adapter (`make_reflective_dataset` builds the records, `propose_new_texts` sends the call through the Reflection Gateway and runs the code checks). Its input:
+Each reflection call is for **one field**, made by that field's GEPA instance through the adapter: `make_reflective_dataset` builds the records, and `propose_new_texts` sends the call through the Reflection Gateway and runs the code checks (one repair allowed; a version that still fails is discarded before any tester call). Its input:
 
 1. The field definition: name, type, sources, extraction hint.
 2. The knowledge node.
 3. The current prompt.
-4. Up to `OPTIMIZER_REFLECTION_MAX_EXAMPLES` failing submissions, each with the expected value, the actual value, and **document text**:
+4. Up to `OPTIMIZER_REFLECTION_MAX_EXAMPLES` failing submissions, each with the expected value, the tester's value **and reasoning**, and **document text**:
    - `OPTIMIZER_USE_FULL_MARKDOWNS=true`: the **entire markdown** of each document. No chunking.
    - `OPTIMIZER_USE_FULL_MARKDOWNS=false`: excerpts around the GT value and around the wrong prediction (window = `OPTIMIZER_EXCERPT_WINDOW_CHARS`). If the GT value cannot be found in the text, use the full markdown of that submission's source documents.
    - `OPTIMIZER_REFLECTION_SOURCE_DOCS_ONLY=true`: send only the documents whose type is in the field's sources.
 5. Optional, recommended: one or two **passing** examples, so the new prompt does not break what already works.
+6. **Part 3 only:** for every triaged case of the field, the **extraction agent's value and reasoning** and the reviewer's note, marked as "real agent failure". For tester-gap cases, this is the only evidence of the failure.
 
 **Token guard (full mode):** if the input exceeds `OPTIMIZER_REFLECTION_MAX_TOKENS`, drop failing examples (the largest first) until it fits. **Never cut a document in the middle.** If a single example does not fit, log it and skip that example in reflection. It still counts in the score.
 
@@ -690,95 +701,108 @@ Each reflection call is for **one field**, made by that field's GEPA instance th
 | `minimal` | Only that field's failing submissions (up to `MAX_EXAMPLES`), and only its source documents if `SOURCE_DOCS_ONLY=true` | Poor: each field has a different prefix | Smaller |
 
 Rule: use `shared` when the shared block plus the largest per-field tail fits in `OPTIMIZER_REFLECTION_MAX_TOKENS`. Otherwise, fall back to `minimal` for that minibatch and log the fallback.
+### 10.7 Evaluation cache [Proposed]
 
-### 10.8 Evaluation cache [Proposed]
+- Key: `(run_id, field, prompt_hash, submission_id, tester_config_hash)`. Value: status, value, reasoning, expected value, correct or not. Stored in MongoDB (`tester_answers`, 10.13).
+- `tester_config_hash` covers the model deployment, wrapper version, document scope, and GT version. A change to any of them makes old answers unusable.
+- The cache serves: parents on minibatches, overlap between minibatch and screen, overlap between stages, and GEPA's native full evaluation after a child passes the screen.
+- Answers that came back with an error are not cached.
+- Part 3 starts with a fresh regression baseline (F4), so GT corrections from triage are always reflected.
 
-- Key: `(run_id, field, prompt_hash, original_submission_id)`. Value: extracted value, expected value, correct or not, broker round, clone ID. Stored in MongoDB (10.14).
-- Because fields are independent (Q11), a field's result on a submission depends only on its own prompt. A result made while another field was being tested is still valid.
-- The cache serves: the parent's minibatch results, overlap between the minibatch and the screen stages, overlap between stages, and GEPA's native full evaluation after a child passes the screen.
-- The **final confirmation** (Phase E) **bypasses** the cache.
-- Answers that came back with an error are not cached. They are asked again.
+### 10.8 Part 3: repair mode [Decided rules, Proposed details]
+
+**Input:** a repair request (Phase E) with, per affected field, the approved prompt version and the triaged `PROMPT` cases: submission, expected value, the agent's value and reasoning, and the reviewer's note.
+
+**Setup**
+1. **Protected set (F4).** The approved prompt on all N with the tester. Every submission it gets right is protected.
+2. **Reproduce (F5).** The approved prompt on each triaged case with the tester:
+   - Tester also wrong → `REPRODUCED`. GEPA can score fixes for it.
+   - Tester right → `TESTER_GAP`. The tester cannot show this failure. It is used as reflection evidence only, and its fix is marked **"verify in Part 2"**.
+   - If the triaged submission is not among the N (a new submission the user uploaded for testing), its markdown is prepared first (Phase A), and it joins the evaluation set for this run.
+3. One GEPA instance per affected field, **seeded with the approved prompt**. Fields without triaged cases are not touched.
+
+**Sampling.** A custom `batch_sampler`: every minibatch contains all `REPRODUCED` cases of the field (up to half the minibatch, `OPTIMIZER_REPAIR_MINIBATCH_TRIAGED_SHARE`), and the rest is drawn from the other N submissions in epoch order.
+
+**Reflection.** Includes the agent's value and reasoning for **all** triaged cases of the field, reproduced or not (10.6, item 6).
+
+**Acceptance (inside `acceptance_criterion`)**
+1. **Minibatch gate:** the child fixes more reproduced cases than its parent on the minibatch, or ties on them and scores higher on the minibatch overall.
+2. **Stepped screen with the regression rule.** At every stage: **no protected submission may break** (allowed breaks: `OPTIMIZER_REGRESSION_TOLERANCE`, default 0). Reject at the first break.
+3. **Final check at 100%:** the field is at ≥ `needed` on all N, and no protected submission is broken.
+
+**Stop**
+
+| Condition | Field result |
+|---|---|
+| All reproduced cases fixed, regression clean | `REPAIRED` |
+| Some reproduced cases fixed, plateau or budget reached | `PARTIAL`: the best accepted candidate, with the cases still failing listed |
+| No accepted candidate | `NOT_REPAIRED`: the approved prompt stays |
+| Only tester-gap cases | `GAP_ONLY`: GEPA still proposes a revision from the agent's reasoning, accepted on the regression rule alone, marked "verify in Part 2" |
+
+**Output:** a new prompt version with status `CANDIDATE` (Section 13), with the repair report.
 
 ### 10.9 Stop conditions [Proposed]
 
-**Per field (stop callbacks of its GEPA instance)**
+**Part 1, per field (stop callbacks)**
 
 | Condition | Field status |
 |---|---|
-| A candidate scores ≥ `needed` correct on **all N** | `DONE` |
-| No new candidate accepted for `OPTIMIZER_PATIENCE` iterations | `STALLED` |
-| The field's share of `OPTIMIZER_MAX_EXTRACTION_RUNS` or `OPTIMIZER_MAX_ITERATIONS` is used | `BUDGET` |
-
-Because every accepted candidate has been scored on all N, the threshold check needs no extra extraction.
+| A candidate scores ≥ `needed` correct on all N | `DONE` |
+| No candidate accepted for `OPTIMIZER_PATIENCE` iterations | `STALLED` |
+| The field's share of `OPTIMIZER_MAX_TESTER_CALLS` or `OPTIMIZER_MAX_ITERATIONS` used | `BUDGET` |
 
 **Per run**
 
 | Condition | Stop reason |
 |---|---|
-| Every field is `DONE`, `STALLED`, or `BUDGET` | `COMPLETE` |
-| Total `OPTIMIZER_MAX_EXTRACTION_RUNS` (real triggers, screen included) used | `BUDGET_EXTRACTIONS` |
-| Failure rate in a broker round > `OPTIMIZER_MAX_FAILURE_RATE` | `PIPELINE_FAILURE` |
+| Every field has stopped | `COMPLETE` |
+| Total `OPTIMIZER_MAX_TESTER_CALLS` used | `BUDGET_CALLS` |
+| Tester error rate > `OPTIMIZER_MAX_FAILURE_RATE` in a window of calls | `PIPELINE_FAILURE` |
 | User cancels | `CANCELLED` |
 
-**Budget counting.** GEPA's `max_metric_calls` counts its own evaluate calls, including calls served from the cache. The **real** budget is the number of extraction triggers. The broker counts them, and a stop callback enforces `OPTIMIZER_MAX_EXTRACTION_RUNS`. Set `max_metric_calls` high enough that it never stops a run first.
+**Budget counting.** GEPA's `max_metric_calls` counts its own evaluate calls, including cached ones. The **real** budget is the number of tester calls actually sent to Azure OpenAI. The tester counts them, and a stop callback enforces `OPTIMIZER_MAX_TESTER_CALLS`. Set `max_metric_calls` high so it never stops a run first. Reflection calls have their own cap (`OPTIMIZER_MAX_REFLECTION_CALLS`).
 
-A stopped field keeps its **best** prompt (the highest score on all N), not its last one.
+A stopped field keeps its **best** prompt (highest score on all N), not its last one.
 
 ### 10.10 Cost model [Proposed]
 
-Triggers for one GEPA iteration of one field:
+Tester calls for one Part 1 field iteration:
 
 ```
-child on minibatch           m        (parent usually cached)
-+ screen, if the gate passes up to N in total, only the new part of each stage
+child on minibatch        m   (parent usually cached)
++ screen, if gate passes  up to N in total (only the new part of each stage)
 ```
 
-The broker merges the minibatch triggers of all fields that are in the same iteration. Screens are merged when they overlap.
+Plus, per run: the baseline (N × number of fields) and the reflection calls (one per iteration per field, plus repairs of failed code checks).
 
-**Fixed costs per run:** the baseline (N triggers: all seed prompts, all fields, one round) and the final confirmation (N triggers).
+**Illustrative Part 1 example** (N = 100, m = 10, 2 fields, 30 iterations each; per field, 12 children pass the gate, of which 6 stop at stage 1, 3 at stage 2 or 3, and 3 are accepted):
+- Baseline: 2 × 100 = 200
+- Minibatches: 2 × 30 × 10 = 600
+- Screens: 2 × (6 × ~20 + 3 × ~55 + 3 × ~95) ≈ 1,140
+- **About 1,940 tester calls and 60 reflection calls.** Most of each tester call is the cached submission prefix (10.12).
 
-**Illustrative example** (N = 100, m = 10, 2 fields, 30 iterations each, minibatches aligned). Assume that 12 children per field pass the minibatch gate, and that of these, 6 stop at stage 1, 3 at stage 2 or 3, and 3 are accepted:
-- Minibatches: 30 × 10 = 300, shared by both fields.
-- Screens per field: 6 × ~20 + 3 × ~55 + 3 × ~95 ≈ 570. Both fields: about 1,140.
-- Baseline and confirmation: 200.
-- **Total: about 1,640 triggers.** With native full evaluation (100 for every child that passes the gate), it would be about 300 + 2 × 12 × 100 + 200 = **2,900**.
+**Part 3** is usually much smaller: one baseline of N per affected field, a few iterations, and screens that stop at the first broken protected case.
 
-The portal shows an estimate before the user clicks Optimize.
+The portal shows an estimate before the user starts a run.
 
 ### 10.11 Parallelism [Decided]
 
-Every independent step runs at the same time. Only true data dependencies are sequential.
+| Level | Runs in parallel |
+|---|---|
+| Fields | One GEPA instance per field, all at once |
+| Tester calls | All calls of a minibatch, a stage, or a baseline at once, up to `OPTIMIZER_TESTER_CONCURRENCY` and the Azure rate limits |
+| Reflection | Instances reflect at the same time, through the Reflection Gateway |
+| Scoring | Each answer is scored as it arrives |
 
-| Level | Runs in parallel | Owner |
-|---|---|---|
-| Fields | One GEPA instance per field, all running at once (one thread or task each) | Optimizer |
-| Extraction across fields | One trigger per submission serves every field. The broker merges the instances' requests. | Evaluation Broker |
-| Submissions in a broker round | All triggers of a round are published together | Broker. The extraction agent processes them in parallel. |
-| Fields inside a submission | Every field of a submission is extracted at the same time | Extraction agent (black box) |
-| Reflection | Each instance reflects for its own field. Instances in the same iteration reflect at the same time, through the Reflection Gateway (10.12). | Optimizer |
-| Scoring | Each submission is scored for every field as soon as its JSON arrives | Broker |
-| Blob clone copies | All copies of a round at once (server-side copy) | Broker |
+**Sequential by necessity (inside one instance, one iteration):** parent on minibatch → reflection → child on minibatch → stage 1 → 2 → 3 → 4 → native full evaluation (from cache).
 
-**Sequential by necessity (inside one GEPA instance, one iteration):**
-
-```
-parent on minibatch  →  reflection  →  child on minibatch  →  screen stage 1 → 2 → 3 → 4  →  (native full evaluation, from cache)
-```
-
-**Only one broker round is in flight at a time** (10.6), because the extraction agent reads the prompt store while it runs.
-
-**Time savers**
-- The parent's minibatch results usually come from the cache, so that step costs nothing.
-- The broker merges minibatch and screen requests from all instances into the same round whenever they overlap.
-- Scoring streams: each JSON is scored when it arrives, not when the round ends.
-- The shared reflection prefix for a minibatch is built while that minibatch's extraction is still running.
-- A field that has reached its target stops reflecting. Its resting prompt still rides along in every round at no extra cost.
+**Time savers:** parents come from the cache; the warm-up for a submission's prefix is done once and shared by every field and candidate; reflection prefixes are built while tester calls are still running; a field that has stopped makes no further calls.
 
 ### 10.12 Prompt caching (Azure OpenAI, GPT-5.4) [Decided: caching required; Proposed: mechanism]
 
 Azure OpenAI caches automatically when a request begins with the **same prefix** as an earlier request. There are no explicit cache markers. The prompt layout is what makes caching work.
 
-**Azure behaviours this design depends on** (verify in the spike, 10.13):
+**Azure behaviours this design depends on** (verify in the spike, 10.14):
 - Caching applies only to prompts of at least 1,024 tokens. Our prompts carry full markdown, so they are far above this.
 - `prompt_cache_key` is combined with the prefix hash for routing. Reusing a key for requests with the same prefix improves hit rates.
 - If more than about 15 requests per minute share the same prefix and key, some overflow to other machines, and hit rates drop.
@@ -796,6 +820,8 @@ Reflection call:
 | L2: minibatch prefix | Full markdown of the minibatch submissions, in a fixed order (submission ID, then document ID) | Once per minibatch. Shared by every field's instance that reflects on the same minibatch. |
 | L3: per-field tail | Field definition, knowledge node, current prompt, expected vs actual per submission | Every call |
 
+Tester call: see 9.3 (L1 wrapper, L2 the submission's markdown, L3 the candidate prompt).
+
 Validation agent call:
 
 | Layer | Content | Changes |
@@ -812,24 +838,48 @@ Validation agent call:
 
 | Caller | `prompt_cache_key` |
 |---|---|
+| Tester | `{run_id}:{submission_id}:{doc_scope_hash}:test:{shard}` |
 | Reflection | `{run_id}:{minibatch_hash}:reflect:{shard}` |
 | Validation agent | `{workspace_id}:{submission_id}:validate` |
 
-**Reflection Gateway.** Each field's GEPA instance makes its own reflection call. A small shared component in the optimizer, the **Reflection Gateway**, sits between the instances and Azure OpenAI. It builds the shared prefix once per minibatch, assigns cache keys and shards, and runs the warm-up (Rules 5 and 6) across instances. Every call and its token usage is written to MongoDB (10.14).
+**Shared gateways.** Each field's GEPA instance makes its own calls. The **In-built Tester** and the **Reflection Gateway** sit between the instances and Azure OpenAI. They build each shared prefix once, assign cache keys and shards, and run the warm-ups (Rules 5 and 6) across instances. Every call and its token usage is written to MongoDB (10.13).
 
-**Rule 5: Shard the fan-out.** Keep each key under about 15 requests per minute. Split the failing fields into shards of `OPTIMIZER_PROMPT_CACHE_SHARD_SIZE`. Each shard has its own key. Example: 30 failing fields with shard size 10 give 3 shards. Each shard writes its prefix once and reads it 9 times.
+**Rule 5: Shard the fan-out.** Keep each key under about 15 requests per minute. Split the calls that share a prefix into shards of `OPTIMIZER_PROMPT_CACHE_SHARD_SIZE`. Each shard has its own key. Example: 30 calls on one submission's prefix with shard size 10 give 3 shards. Each shard writes the prefix once and reads it 9 times.
 
-**Rule 6: Warm, then fan out.** For each shard, send one call first. When it returns, send the rest of the shard in parallel. Different shards warm at the same time. Without warm-up, simultaneous calls all miss, because nothing is cached yet. Controlled by `OPTIMIZER_PROMPT_CACHE_WARMUP`.
+**Rule 6: Warm, then fan out.** For each shard, send one call first. When it returns, send the rest of the shard in parallel. Different shards (and different submissions) warm at the same time. Without warm-up, simultaneous calls all miss, because nothing is cached yet. Controlled by `OPTIMIZER_PROMPT_CACHE_WARMUP`.
 
-**Rule 7: Expect hits within a minibatch.** Between two minibatches there are extraction rounds that can take longer than the in-memory cache lifetime. Do not count on L2 hits across minibatches. L1 hits across iterations depend on timing and on extended retention (`OPTIMIZER_PROMPT_CACHE_RETENTION`).
+**Rule 7: Keep prefixes warm.** A submission's tester prefix is reused across iterations whenever that submission returns in a minibatch or a screen. Tester calls are fast, so gaps are often inside the in-memory cache lifetime, but do not count on it. Extended retention (`OPTIMIZER_PROMPT_CACHE_RETENTION`) helps most here, if the spike confirms support. L1 hits across iterations depend on timing and on extended retention (`OPTIMIZER_PROMPT_CACHE_RETENTION`).
 
-**Rule 8: Measure.** Record `cached_tokens` and total input tokens from the usage data of every response. Compute the hit rate per run, per field, per minibatch, per caller, and per shard. A falling hit rate means that something is changing the prefix. Show it in the run report.
+**Rule 8: Measure.** Record `cached_tokens` and total input tokens from the usage data of every response. Compute the hit rate per run, per field, per caller (tester, reflection, validation), and per shard. A falling hit rate means that something is changing the prefix. Show it in the run report.
 
-**Expected effect (illustrative):** 20 failing fields, a shared L1+L2 of 120k tokens, a tail of 3k tokens, shard size 10. Without caching, the input is about 2.5M full-price tokens per iteration. With caching, it is 2 shard prefixes at full price (240k) plus about 2.2M at the cached rate, plus the tails. Actual prices depend on the deployment type.
+**Expected effect (illustrative):** one submission prefix of 40k tokens, used by 2 fields × 20 candidates over a run = 40 tester calls. Without caching: 1.6M full-price input tokens for that submission. With caching: about 40k at full price plus 1.56M at the cached rate, plus the short tails. Actual prices depend on the deployment type.
 
-### 10.13 Caching spike (do this first) [Proposed]
+### 10.13 Persistence: everything in MongoDB, nothing on local disk [Decided]
 
-Caching behaviour can differ between Azure and OpenAI, between the Chat Completions and Responses APIs, and between models. Before you build the reflection client, run a short spike on the **actual** GPT-5.4 deployment:
+Every output of the optimizer and of every GEPA instance is written to **MongoDB** as it happens. Nothing is kept in local files: no GEPA run folders, no journey files, no local logs as a record.
+
+| Collection | One document per | Content |
+|---|---|---|
+| `optimization_runs` | run | Part (1 or 3), run manifest (inputs snapshot, evaluation order, stage sizes, configuration, GEPA version, tester config), status, stop reason, timings, report |
+| `field_runs` | run × field | GEPA instance settings, status, best candidate, iterations, calls used, stop reason; Part 3: protected set, reproduced and gap cases, repair result |
+| `candidates` | prompt candidate | Field, text and hash, parent, origin (`seed`, `approved`, `reflection`, `repair`), outcome (`discarded_by_checks`, `rejected_minibatch`, `rejected_stage_k`, `rejected_regression`, `accepted`), minibatch and stage scores, score on all N, diff from parent |
+| `tester_answers` | field × prompt × submission × tester config | The evaluation cache (10.7): status, value, reasoning, expected, correct, token usage |
+| `reflections` | reflection call | Field, iteration, parent, prefix hash, per-field tail, reply, token usage (`cached_tokens` included), latency |
+| `prompt_prefixes` | shared prefix | Prefix text stored **once** per hash (tester and reflection). Large ones in GridFS. |
+| `stage_screens` | screen of one child | Stage by stage: set size, child and parent counts, broken protected cases (Part 3), decision |
+| `pareto_snapshots` | field × iteration | GEPA's frontier: candidates and the submissions each one wins |
+| `gepa_state` | field × iteration | Serialized GEPA state, for resume |
+| `run_events` | event | The live progress feed for the portal |
+
+**Rules**
+- Writes happen in GEPA's callbacks and in the tester and gateway, **before** the next step starts. A crash never loses a completed step.
+- **Do not pass a persistent `run_dir` to GEPA.** If the pinned GEPA version needs a directory to resume, the optimizer writes the latest `gepa_state` from MongoDB to a temporary directory at resume time and deletes it afterwards. The temporary directory is never a source of truth (Q19).
+- Application logs go to the platform log service with the correlation fields of Section 18.
+- Documents over MongoDB's size limit go to GridFS, referenced from the parent document.
+
+### 10.14 Caching spike (do this first) [Proposed]
+
+Caching behaviour can differ between Azure and OpenAI, between the Chat Completions and Responses APIs, and between models. Before you build the tester and reflection clients, run a short spike on the **actual** GPT-5.4 deployment:
 
 | # | Test | Decides |
 |---|---|---|
@@ -841,166 +891,253 @@ Caching behaviour can differ between Azure and OpenAI, between the Chat Completi
 
 Record the results in the repository documentation. The client must read all of these choices from configuration, so that a later Azure change needs only a config update.
 
-### 10.14 Persistence: everything in MongoDB, nothing on local disk [Decided]
+## 11. Real testing path (Part 2)
 
-Every output of the optimizer and of every GEPA instance is written to **MongoDB** as it happens. Nothing is kept in local files: no GEPA run folders, no journey files, no local logs as a record. [Decided]
+This is the **only** place the extraction agent is called, and only for submissions the user selects. [Decided]
 
-| Collection | One document per | Content |
+### 11.1 Non-prod topology [Open: D1, dedicated instance assumed]
+
+| | Regular non-prod instance | Onboarding instance (assumed) |
 |---|---|---|
-| `optimization_runs` | run | Run manifest (inputs snapshot, evaluation order, stage sizes, configuration, GEPA version), status, stop reason, timings, final report |
-| `field_runs` | run × field | GEPA instance settings, status, best candidate, iteration count, budget used, stop reason |
-| `candidates` | prompt version | Field, prompt text and hash, parent, origin (`seed`, `reflection`, `repair`), outcome (`discarded_by_checks`, `rejected_minibatch`, `rejected_stage_k`, `accepted`), minibatch scores, stage scores, full score on N, diff from the parent |
-| `reflections` | reflection call | Field, iteration, parent, prefix hash, the per-field tail, reply, token usage (`cached_tokens` included), latency |
-| `reflection_prefixes` | shared prefix (L1 + L2) | The prefix text, stored **once** per hash. Large prefixes go to GridFS. |
-| `evaluations` | field × prompt × submission | The evaluation cache (10.8) |
-| `broker_rounds` | broker round | Submissions triggered, each field's prompt hash and purpose, clone IDs, timings, failures |
-| `stage_screens` | screen of one child | Stage by stage: set size, child and parent correct counts, decision |
-| `pareto_snapshots` | field × iteration | GEPA's frontier: candidates and the submissions each one wins |
-| `gepa_state` | field × iteration | Serialized GEPA state, for resume |
-| `run_events` | event | The live progress feed for the portal (replaces a journey file) |
+| Code | Same image and version as prod | Same image and version as prod |
+| Trigger topic | Intake topic | `onboarding.extraction.requests` |
+| Prompt store | Runtime prompt store (frozen prompts) | **Onboarding prompt store** (approved versions under test) |
+| Output container | Regular output | `onboarding-output` |
+| Used by | QA, through intake | Real Test Runner only |
 
-**Rules**
-- Writes happen in GEPA's callbacks and in the broker, **before** the next step starts. A crash never loses a completed step.
-- **Do not pass a persistent `run_dir` to GEPA.** If the pinned GEPA version needs a directory to resume, the optimizer writes the latest `gepa_state` from MongoDB to a temporary directory at resume time, and deletes it afterwards. The temporary directory is never a source of truth (Q19).
-- Application logs go to the platform's log service, with the correlation fields of Section 17. They are not stored as local files.
-- A document over MongoDB's size limit goes to GridFS, with a reference in the parent document.
+This works without code change only if the topic name, the prompt store target, and the output container are **configuration** in the extraction agent (Q7). Option A (one shared instance) would make real tests read the same prompt store as QA, so a real test could change QA's prompts while it runs.
 
+### 11.2 Real-test round trip
 
-## 11. Configuration (`.env`)
+The Real Test Runner calls this once per real test. Build it as one function: `run_real_test(test_id, approved_versions, submission_ids) → per-field results`.
 
-All settings are read **once at run start** and saved in the run manifest. Changes to `.env` never affect a run in progress.
+| Step | Caller | Callee | Action |
+|---|---|---|---|
+| R1 | Real Test Runner | MongoDB | Writes each field's **approved** prompt to the onboarding prompt store |
+| R2 | Real Test Runner | Blob | **Clone:** server-side copy of each selected submission's raw documents to a clone ID (11.4). Copies must be byte-identical. |
+| R3 | Real Test Runner | Kafka `onboarding.extraction.requests` | One trigger per clone ID (intake event schema, workspace metadata) |
+| R4 | Kafka | Extraction Agent | Consumes. Processes the submissions in parallel. |
+| R5 | Extraction Agent | Blob, MongoDB (black box) | Reads the documents and prompts, extracts, writes one JSON per clone ID to `onboarding-output`, with value and reasoning per field |
+| R6 | Blob → Event Grid → Bridge | Kafka `onboarding.extraction.completed` | Completion event, key = clone ID |
+| R7 | Real Test Runner | Blob | Consumes the event, reads the JSON |
+| R8 | Real Test Runner | Kafka DLQ | Bad events to `onboarding.extraction.completed.dlq` (11.5) |
+| R9 | Real Test Runner | MongoDB | Scores each field with the shared normalization code (9.4). Saves value, reasoning, expected, pass or fail. |
+| R10 | Real Test Runner | In-built Tester | **Fidelity check:** the same approved prompts on the same submissions with the tester. Saves the agreement per field (9.5). |
 
-### 11.1 Optimizer behaviour
+**One real test per LOB at a time.** The onboarding prompt store holds one prompt per field (C3), so a second test for the same LOB waits until the first one is complete. Tests for different LOBs can run at the same time if prompt records are keyed by LOB (Q8).
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant R as Real Test Runner
+    participant M as MongoDB
+    participant B as Blob
+    participant K1 as Kafka requests
+    participant X as Extraction Agent
+    participant EG as Event Grid
+    participant F as Bridge Function
+    participant K2 as Kafka completed
+    participant DLQ as Kafka DLQ
+
+    R->>M: Write approved prompts to onboarding prompt store
+    R->>B: Copy raw docs to clone IDs
+    R->>K1: One trigger per clone ID
+    K1->>X: Consume
+    Note over X: Black box - classify, ADI, chunk, extract
+    X->>B: JSON per clone ID - value and reasoning
+    B-)EG: BlobCreated
+    EG->>F: Event
+    F->>K2: Completion event, key = clone ID
+    K2->>R: Consume
+    R->>B: Read JSON
+    alt Valid and belongs to this test
+        R->>M: Score and save per-field results
+    else Invalid after retries
+        R->>DLQ: Original event and error reason
+    end
+```
+
+### 11.3 Kafka specification (Confluent Cloud)
+
+| Topic | Producer | Consumer | Partitions | Retention | Key |
+|---|---|---|---|---|---|
+| `onboarding.extraction.requests` | Real Test Runner | Extraction Agent (onboarding instance) | 3 | 3 days (`259200000`) | clone ID |
+| `onboarding.extraction.completed` | Bridge Function | Real Test Runner (group `onboarding-realtest`) | 3 | 7 days (`604800000`) | clone ID |
+| `onboarding.extraction.completed.dlq` | Real Test Runner | A person, through an alert | 1 | 30 days (`2592000000`) | clone ID |
+
+- All topics: `cleanup.policy=delete`. Replication and `min.insync.replicas` are fixed by Confluent Cloud. Messages carry IDs and paths only.
+- **Schemas:** `onboarding.extraction.requests-value` = the intake event schema, registered again and kept in sync with intake (`BACKWARD`). The producer uses `auto.register.schemas=false` and `use.latest.version=true`. The completed and DLQ schemas are new: clone ID, blob path, blob size, event time, Event Grid event ID; the DLQ adds the original event, error reason, retry count, failure time, test ID. Use the same format as the intake topic.
+- **Access:** `sa-realtest-runner` WRITE requests, READ completed, WRITE dlq. `sa-extraction-onboarding` READ requests. `sa-blob-bridge` WRITE completed. No account has access to the intake topic or a production cluster.
+- **Clients:** producers `acks=all`, `enable.idempotence=true`. Consumer `enable.auto.commit=false`; commit after the result is stored or sent to the DLQ.
+- **Event Grid:** `BlobCreated` only, container `onboarding-output` only, subject ends with `.json`. Delivery is at-least-once.
+
+### 11.4 Identifiers
+
+| ID | Format | Example |
+|---|---|---|
+| Real test ID | `t{NNNN}` per workspace | `t0007` |
+| **Clone submission ID** | `{original}__{test_id}` | `SUB-1__t0007` |
+
+The clone ID is the correlation key on the Blob paths, both Kafka topics, the output JSON, and the result records. GT is found with the original ID. **Confirm (Q5, Q6):** the agent puts the submission ID in the output path, accepts this ID format, and needs no intake data from outside Blob.
+
+### 11.5 Event handling
+
+| Situation | Action |
+|---|---|
+| Duplicate completion event (clone ID already has a result) | Skip |
+| Event for a test that is no longer active | Skip and log |
+| Malformed event, or clone ID not in the expected pattern | DLQ |
+| JSON missing, empty, or invalid | Retry 3 times, then DLQ. Submission `FAILED`. |
+| No event before `REALTEST_TIMEOUT_SECONDS` | Check Blob directly once. If there is no file, `FAILED`. |
+| A field missing from the JSON | That field fails, with "missing from agent output" |
+
+`FAILED` submissions are shown separately. "The prompt is wrong" and "the pipeline failed" are different problems, and pipeline failures never go to triage as prompt problems.
+
+### 11.6 Expected agent output [Decided content, Open format]
+
+For each field, the JSON must carry at least the **value** and the **reasoning** (C4). Document ID and quote are used if present. Confirm the exact JSON shape before building the parser (Q21).
+
+## 12. Triage
+
+### 12.1 Purpose [Decided]
+
+Only real prompt problems may reach Part 3. Triage sorts every failed field-and-submission pair from a real test by cause, using the agent's value and reasoning, before anything is sent to the optimizer.
+
+### 12.2 Verdicts
+
+| Verdict | Meaning | Typical evidence | Routed to |
+|---|---|---|---|
+| `PROMPT` | The agent had the right document and text, and still answered wrong | Reasoning cites the right document but picks the wrong value, or misreads an instruction | **Part 3** (repair request) |
+| `CLASSIFICATION` | The document holding the value was given the wrong type, so it was not in view for the field | Reasoning says the value was not found, or cites the wrong document type | Extraction agent owners |
+| `CHUNKING` | The text holding the value was not in what the agent saw | Reasoning shows a partial document, or the value sits across a chunk boundary | Extraction agent owners |
+| `GT_WRONG` | The agent was right and the ground truth is wrong | Reasoning and documents support the agent's value | Ground-truth correction (Phase B) |
+| `OTHER` | Anything else (pipeline, format, agent error) | | Extraction agent owners, with a note |
+
+### 12.3 Rules [Proposed]
+
+- A person records every verdict. An optional **triage assistant** (an LLM call over the agent's reasoning and the markdown) may suggest a verdict, but never decides one.
+- Each verdict carries a short note. For `PROMPT`, the note says what the agent did wrong ("took the quote date").
+- A repair request contains only `PROMPT` cases, grouped by field.
+- Every verdict is stored in MongoDB (`triage_cases`), including the ones that don't go to Part 3. Recurring `CLASSIFICATION` and `CHUNKING` causes are reported to the agent's owners.
+- A `GT_WRONG` verdict updates the ground truth through the normal override flow. The next Part 3 regression baseline (F4) uses the corrected value.
+
+## 13. Prompt versions and approval
+
+### 13.1 Lifecycle [Decided intent, Proposed mechanism]
+
+Every prompt the user can review is a **prompt version**: one prompt per field, numbered within the workspace.
+
+| Status | Set by | Meaning |
+|---|---|---|
+| `DRAFT` | Optimizer, end of Part 1 | Reached its result in Part 1. Not yet reviewed. |
+| `CANDIDATE` | Optimizer, end of Part 3 | A repair of an approved version. Not yet reviewed. |
+| `APPROVED` | User | Reviewed. Can be used in real tests. Starting point for Part 3. |
+| `REJECTED` | User | Not accepted. Kept for history. |
+| `SUPERSEDED` | System | A newer version of the field was approved |
+| `FROZEN` | User | Final. Copied to the runtime prompt store. |
+
+### 13.2 Rules
+
+- Only `APPROVED` versions reach the onboarding prompt store and real tests. [Proposed]
+- Part 3 always starts from the field's current `APPROVED` version. [Decided]
+- A version stores its prompt text, parent version, origin run, accuracy on all N (tester), real-test history, triage cases it was meant to fix, its "verify in Part 2" cases, approver, and times.
+- The review screen shows: the text, the diff from the parent, accuracy on all N, remaining misses, and for a `CANDIDATE`, the repair report (fixed, still failing, verify in Part 2, regression result).
+- **Freeze** needs an `APPROVED` version per field with at least one completed real test (S5). The frozen set is copied to the runtime prompt store as a new versioned record. Earlier frozen sets are kept.
+
+## 14. Configuration (`.env`)
+
+Optimizer settings are read **once at run start** and saved in the run manifest. Changes never affect a run in progress. Secrets come from Key Vault or the platform's secret store in deployed environments; `.env` is for local development only.
+
+### 14.1 Optimizer: loop and budget
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `OPTIMIZER_USE_FULL_MARKDOWNS` | `true` | `true`: entire markdown per document in reflection. `false`: excerpts. **[Decided]** |
-| `OPTIMIZER_REFLECTION_SOURCE_DOCS_ONLY` | `true` | Send only the field's source document types to reflection |
-| `OPTIMIZER_REFLECTION_MAX_EXAMPLES` | `3` | Max failing submissions per reflection call |
-| `OPTIMIZER_REFLECTION_INCLUDE_PASSING` | `1` | Passing examples added per reflection call |
-| `OPTIMIZER_REFLECTION_MAX_TOKENS` | `150000` | Token guard for one reflection call |
-| `OPTIMIZER_EXCERPT_WINDOW_CHARS` | `1500` | Characters before and after a match (excerpt mode only) |
-| `OPTIMIZER_REFLECTION_CONCURRENCY` | `8` | Max reflection calls in flight at the same time (also bounded by the Azure deployment's rate limits) |
-| `OPTIMIZER_REFLECTION_CONTEXT_MODE` | `shared` | `shared`: same minibatch documents in every field call (best caching). `minimal`: per-field documents only. See 10.7. |
-| `OPTIMIZER_LLM_API` | `chat_completions` | `chat_completions` or `responses`. Set from the spike result (10.13). |
-| `OPTIMIZER_PROMPT_CACHE_RETENTION` | `in_memory` | `in_memory` or `24h`. Use `24h` only if the spike confirms support. |
-| `OPTIMIZER_PROMPT_CACHE_SHARD_SIZE` | `10` | Max field calls per cache key in one burst. Keep each key under ~15 requests per minute. |
-| `OPTIMIZER_PROMPT_CACHE_WARMUP` | `true` | Send one call per shard first, then the rest in parallel |
-| `OPTIMIZER_STREAM_SCORING` | `true` | Score each submission as its JSON arrives |
-| `OPTIMIZER_TARGET_SCORE` | `0.95` | Per-field threshold **[Decided]** |
-| `OPTIMIZER_MIN_FIELD_PRESENCE` | `10` | Minimum submissions (of all N) in which the field is present |
-| `OPTIMIZER_MINIBATCH_SIZE` | `10` | Submissions per minibatch (GEPA `reflection_minibatch_size`) |
-| `OPTIMIZER_EVAL_STAGES` | `0.25,0.5,0.75,1.0` | Screen stages as fractions of N (10.5) **[Decided]** |
+| `OPTIMIZER_TARGET_SCORE` | `0.95` | Per-field threshold on all N **[Decided]** |
+| `OPTIMIZER_MIN_FIELD_PRESENCE` | `10` | Minimum submissions (of N) in which a field is present |
+| `OPTIMIZER_MINIBATCH_SIZE` | `10` | GEPA `reflection_minibatch_size` |
+| `OPTIMIZER_EVAL_STAGES` | `0.25,0.5,0.75,1.0` | Screen stages as fractions of N **[Decided]** |
 | `OPTIMIZER_EVAL_MIN_STAGE_SIZE` | `10` | Smallest stage, in submissions |
 | `OPTIMIZER_STAGE_RULE` | `not_worse` | `not_worse` or `strictly_better` (10.5) |
-| `OPTIMIZER_STAGE_TOLERANCE` | `0` | Submissions the child may trail its parent by at a stage |
-| `OPTIMIZER_BROKER_MERGE_WINDOW_MS` | `2000` | How long the broker collects requests before a round (10.6) |
-| `OPTIMIZER_FINAL_CONFIRM` | `true` | Run all best prompts on all N, with no cache, at the end |
-| `OPTIMIZER_GEPA_MAX_METRIC_CALLS` | `100000` | GEPA's own counter. Set high. The real budget is `OPTIMIZER_MAX_EXTRACTION_RUNS`. |
-| `OPTIMIZER_GEPA_VERSION` | pinned | The GEPA version checked at startup (Q18) |
-| `OPTIMIZER_MAX_ITERATIONS` | `30` | Iteration budget |
-| `OPTIMIZER_MAX_EXTRACTION_RUNS` | `2000` | Budget of real extraction triggers, screen included |
+| `OPTIMIZER_STAGE_TOLERANCE` | `0` | Submissions a child may trail its parent by at a stage |
+| `OPTIMIZER_MAX_ITERATIONS` | `30` | GEPA iterations per field |
+| `OPTIMIZER_MAX_TESTER_CALLS` | `5000` | Real budget: tester calls sent to Azure OpenAI per run |
+| `OPTIMIZER_MAX_REFLECTION_CALLS` | `200` | Reflection calls per run, repairs included |
 | `OPTIMIZER_PATIENCE` | `5` | Iterations without an accepted candidate before a field is `STALLED` |
-| `OPTIMIZER_MIN_GAIN` | `0.005` | Minimum improvement that counts |
-| `OPTIMIZER_MAX_FAILURE_RATE` | `0.20` | Pipeline failure stop |
-| `OPTIMIZER_EXTRACTION_TIMEOUT_SECONDS` | `1800` | Wait for one extraction round |
-| `OPTIMIZER_RANDOM_SEED` | `42` | Seed for the evaluation order and for GEPA's sampler (same in every instance) |
-| `OPTIMIZER_CLONE_RETENTION_DAYS` | `7` | Delete clone inputs and outputs after this |
-| `OPTIMIZER_DRY_RUN` | `false` | Run setup and preflight, but publish no triggers |
-| `OPTIMIZER_MONGO_GRIDFS_THRESHOLD_BYTES` | `8000000` | Documents above this size go to GridFS (10.14) |
+| `OPTIMIZER_MAX_FAILURE_RATE` | `0.20` | Tester error rate that stops the run |
+| `OPTIMIZER_GEPA_MAX_METRIC_CALLS` | `100000` | GEPA's own counter. Set high. |
+| `OPTIMIZER_GEPA_VERSION` | pinned | Checked at startup (Q18) |
+| `OPTIMIZER_RANDOM_SEED` | `42` | Evaluation order and GEPA's sampler (same in every instance) |
+| `OPTIMIZER_DRY_RUN` | `false` | Run preflight and setup, but make no tester or reflection calls |
+| `OPTIMIZER_MONGO_GRIDFS_THRESHOLD_BYTES` | `8000000` | Documents above this go to GridFS |
 
-### 11.2 Models
+### 14.2 In-built tester
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TESTER_LLM_DEPLOYMENT` | — | Azure OpenAI deployment that mirrors the agent's extraction model (9.2) |
+| `OPTIMIZER_TESTER_TEMPERATURE` | `0` | Or the agent's setting |
+| `OPTIMIZER_TESTER_WRAPPER_VERSION` | `v1` | Version of the agent-like wrapper. Part of the cache key. |
+| `OPTIMIZER_TESTER_DOC_SCOPE` | `source_types` | `source_types` (mirror classification) or `all` (best caching) |
+| `OPTIMIZER_TESTER_CONCURRENCY` | `32` | Tester calls in flight, also bounded by Azure rate limits |
+| `OPTIMIZER_TESTER_MIN_AGREEMENT` | `0.9` | Agreement with the agent below which the portal flags the tester (9.5) |
+
+### 14.3 Reflection and Part 3
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `REFLECTION_LLM_DEPLOYMENT` | — | GPT-5.4 deployment for reflection **[Decided model]** |
+| `OPTIMIZER_USE_FULL_MARKDOWNS` | `true` | `true`: entire markdown in reflection. `false`: excerpts. **[Decided]** |
+| `OPTIMIZER_REFLECTION_CONTEXT_MODE` | `shared` | `shared` or `minimal` (10.6) |
+| `OPTIMIZER_REFLECTION_SOURCE_DOCS_ONLY` | `true` | Only the field's source document types |
+| `OPTIMIZER_REFLECTION_MAX_EXAMPLES` | `3` | Failing submissions per reflection call |
+| `OPTIMIZER_REFLECTION_INCLUDE_PASSING` | `1` | Passing examples per call |
+| `OPTIMIZER_REFLECTION_MAX_TOKENS` | `150000` | Token guard |
+| `OPTIMIZER_EXCERPT_WINDOW_CHARS` | `1500` | Excerpt mode only |
+| `OPTIMIZER_REFLECTION_CONCURRENCY` | `8` | Reflection calls in flight |
+| `OPTIMIZER_REPAIR_MINIBATCH_TRIAGED_SHARE` | `0.5` | Max share of a Part 3 minibatch taken by reproduced cases |
+| `OPTIMIZER_REGRESSION_TOLERANCE` | `0` | Protected submissions a Part 3 candidate may break **[Decided: 0]** |
+
+### 14.4 Prompt caching (Azure OpenAI)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `OPTIMIZER_LLM_API` | `chat_completions` | `chat_completions` or `responses`, from the spike (10.14) |
+| `OPTIMIZER_PROMPT_CACHE_RETENTION` | `in_memory` | `in_memory` or `24h`, if the spike confirms support |
+| `OPTIMIZER_PROMPT_CACHE_SHARD_SIZE` | `10` | Calls per cache key in one burst (keep under ~15 per minute) |
+| `OPTIMIZER_PROMPT_CACHE_WARMUP` | `true` | One call per shard first, then the rest |
+| `VALIDATION_PROMPT_CACHE_KEY_PREFIX` | — | Prefix for validation cache keys |
+
+### 14.5 Models and services
 
 | Variable | Meaning |
 |---|---|
-| `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION` | Azure OpenAI resource used by the optimizer and the validation agent |
-| `REFLECTION_LLM_DEPLOYMENT` | GPT-5.4 deployment name for reflection **[Decided model]** |
-| `VALIDATION_LLM_DEPLOYMENT` | GPT-5.4 deployment name for the validation agent **[Decided model]** |
-| `VALIDATION_PROMPT_CACHE_KEY_PREFIX` | Prefix for validation cache keys (10.12, Rule 4) |
-| `ADI_ENDPOINT`, `ADI_MODEL_ID`, `ADI_API_VERSION` | Must match the extraction agent's settings |
+| `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION` | Azure OpenAI resource for tester, reflection, and validation |
+| `VALIDATION_LLM_DEPLOYMENT` | GPT-5.4 deployment for the validation agent |
+| `ADI_ENDPOINT`, `ADI_MODEL_ID`, `ADI_API_VERSION` | Must match the extraction agent's ADI settings |
+| `MONGO_URI`, `MONGO_DB_DESIGN` | Design-time database (inputs and all optimizer records) |
+| `MONGO_DB_ONBOARDING_PROMPTS`, `MONGO_COLLECTION_ONBOARDING_PROMPTS` | Prompt store read by the onboarding extraction instance (Real Test Runner only) |
+| `MONGO_DB_RUNTIME_PROMPTS`, `MONGO_COLLECTION_RUNTIME_PROMPTS` | Runtime prompt store (freeze only) |
+| `BLOB_ACCOUNT_URL`, `BLOB_CONTAINER_WORKSPACES` | Prepared documents |
 
-### 11.3 Infrastructure
+### 14.6 Real Test Runner
 
 | Variable | Meaning |
 |---|---|
 | `KAFKA_BOOTSTRAP_SERVERS`, `KAFKA_API_KEY`, `KAFKA_API_SECRET` | Confluent non-prod cluster |
 | `SCHEMA_REGISTRY_URL`, `SCHEMA_REGISTRY_KEY`, `SCHEMA_REGISTRY_SECRET` | Schema Registry |
-| `KAFKA_TOPIC_REQUESTS` | `gepa.extraction.requests` |
-| `KAFKA_TOPIC_COMPLETED` | `gepa.extraction.completed` |
-| `KAFKA_TOPIC_DLQ` | `gepa.extraction.completed.dlq` |
-| `KAFKA_CONSUMER_GROUP` | `gepa-evaluator` |
-| `MONGO_URI`, `MONGO_DB_DESIGN` | Design-time database |
-| `MONGO_DB_GEPA_PROMPTS`, `MONGO_COLLECTION_GEPA_PROMPTS` | Prompt store read by the GEPA extraction instance |
-| `MONGO_DB_RUNTIME_PROMPTS`, `MONGO_COLLECTION_RUNTIME_PROMPTS` | Runtime prompt store (freeze target) |
-| `BLOB_ACCOUNT_URL` | Non-prod storage account |
-| `BLOB_CONTAINER_WORKSPACES`, `BLOB_CONTAINER_GEPA_INPUT`, `BLOB_CONTAINER_GEPA_OUTPUT` | Containers |
+| `KAFKA_TOPIC_REQUESTS`, `KAFKA_TOPIC_COMPLETED`, `KAFKA_TOPIC_DLQ` | `onboarding.extraction.*` |
+| `KAFKA_CONSUMER_GROUP` | `onboarding-realtest` |
+| `BLOB_CONTAINER_ONBOARDING_INPUT`, `BLOB_CONTAINER_ONBOARDING_OUTPUT` | Clone inputs and agent outputs |
+| `REALTEST_TIMEOUT_SECONDS` | Wait for one real test (default `1800`) |
+| `REALTEST_CLONE_RETENTION_DAYS` | Delete clone inputs and outputs after this (default `7`) |
 
-Secrets come from Key Vault or the platform's secret store in deployed environments. `.env` is for local development only.
+The **optimizer has no Kafka or onboarding-container settings**. If any are present in its environment, it refuses to start.
 
-**Startup guard:** at startup, the optimizer checks that every endpoint, cluster, database, and container name is on a **non-prod allow-list**. If one is not, it refuses to start.
+**Startup guard:** every service checks that each endpoint, cluster, database, and container is on a **non-prod allow-list**, and refuses to start otherwise.
 
-## 12. Identifiers and correlation
+## 15. Data stores
 
-| ID | Format | Example |
-|---|---|---|
-| Run ID | `r{NN}` per workspace, or a ULID | `r07` |
-| Broker round | `b{NNNN}`, increasing within a run | `b0042` |
-| **Clone submission ID** | `{original}__{run}_{round}` | `SUB-1__r07_b0042` |
-| Field iteration | GEPA iteration number of one field's instance | `effective_date` iteration 12 |
-| Purpose | `baseline`, `parent`, `child`, `stage1` … `stage4`, `confirm` | `stage2` |
-
-- One broker round can serve several fields, each with its own purpose and GEPA iteration. So the clone ID carries the **round**, and the `broker_rounds` document maps each field in that round to its prompt hash, purpose, and iteration.
-- The **clone ID** is the correlation key everywhere: the Blob input path, the Kafka key on both topics, the output JSON path, and the result records.
-- The broker parses run and round from the clone ID, and finds GT with the original ID.
-
-**Must confirm (Q5, Q6):** the extraction agent puts the submission ID in the output path, accepts this ID format (length, `_` characters), and does not need intake data from anywhere other than Blob.
-
-## 13. Kafka specification (Confluent Cloud)
-
-### 13.1 Topics
-
-| Topic | Producer | Consumer | Partitions | Retention | Key |
-|---|---|---|---|---|---|
-| `gepa.extraction.requests` | Optimizer | Extraction Agent (GEPA instance) | 3 | 3 days (`259200000`) | clone ID |
-| `gepa.extraction.completed` | Bridge Function | Optimizer (`gepa-evaluator`) | 3 | 7 days (`604800000`) | clone ID |
-| `gepa.extraction.completed.dlq` | Optimizer | Person, through an alert | 1 | 30 days (`2592000000`) | clone ID |
-
-All topics: `cleanup.policy=delete`. Replication and `min.insync.replicas` are fixed by Confluent Cloud. Messages carry **IDs and paths only**.
-
-### 13.2 Schemas (Schema Registry)
-
-| Subject | Schema | Owner | Compatibility |
-|---|---|---|---|
-| `gepa.extraction.requests-value` | **Same as the intake event schema**, registered again | Kept in sync with intake | `BACKWARD` |
-| `gepa.extraction.completed-value` | clone ID, blob path, blob size, event time, Event Grid event ID | GEPA | `BACKWARD` |
-| `gepa.extraction.completed.dlq-value` | original completed event (nested), error reason, retry count, failure time, run ID (optional), iteration (optional) | GEPA | `BACKWARD` |
-
-- The optimizer producer: `auto.register.schemas=false`, `use.latest.version=true`.
-- Add "update the GEPA subject" to the intake schema release checklist.
-- Use the same format as the intake topic (Avro, JSON Schema, or Protobuf).
-
-### 13.3 Access
-
-| Service account | Permissions |
-|---|---|
-| `sa-gepa-optimizer` | WRITE `requests`, READ `completed` (group `gepa-evaluator`), WRITE `dlq` |
-| `sa-extraction-gepa` | READ `requests` (its consumer group) |
-| `sa-blob-bridge` | WRITE `completed` |
-
-No GEPA account has access to the intake topic or to any production cluster.
-
-### 13.4 Client settings
-
-- Producers: `acks=all`, `enable.idempotence=true`.
-- Optimizer consumer: `enable.auto.commit=false`. Commit after the result is stored or sent to the DLQ.
-
-### 13.5 Event Grid subscription
-
-`BlobCreated` only. Container `gepa-output` only. Subject ends with `.json`. Delivery is at-least-once, so duplicates are expected.
-
-## 14. Data stores
-
-### 14.1 Blob layout
+### 15.1 Blob layout
 
 ```
 workspaces/                                  (container: BLOB_CONTAINER_WORKSPACES)
@@ -1010,74 +1147,131 @@ workspaces/                                  (container: BLOB_CONTAINER_WORKSPAC
       markdown/{document_id}.md               written once by the Preparation Service
       adi/{document_id}.json                  raw ADI result, for audit
 
-gepa-input/                                  (container: BLOB_CONTAINER_GEPA_INPUT)
-  {clone_id}/...                              byte-identical copy of raw/, deleted after retention
+onboarding-input/                            (container: BLOB_CONTAINER_ONBOARDING_INPUT)
+  {clone_id}/...                              byte-identical copy of raw/ for a real test, deleted after retention
 
-gepa-output/                                 (container: BLOB_CONTAINER_GEPA_OUTPUT)
+onboarding-output/                           (container: BLOB_CONTAINER_ONBOARDING_OUTPUT)
   {clone_id}/...json                          written by the extraction agent, deleted after retention
 ```
 
-The `gepa-input` path must match where the extraction agent looks for a submission's documents (C4). Confirm the exact layout (Q5).
+The optimizer reads only `markdown/`. The `onboarding-input` layout must match where the extraction agent looks for a submission's documents (Q5).
 
-### 14.2 MongoDB collections
+### 15.2 MongoDB collections
 
 | Collection | Key | Content | Writer |
 |---|---|---|---|
 | `workspaces` | ws | LOB, region, metadata, status | Portal |
 | `document_types` | ws, type | name, classification hint | Portal |
-| `fields` | ws, field | type, sources, extraction hint, seed prompt reference | Portal |
+| `fields` | ws, field | type, sources, extraction hint, seed prompt | Portal |
 | `submissions` | ws, sub | broker, document list, upload status | Portal |
 | `document_manifest` | ws, sub, doc | content hash, ADI model and version, markdown path, pages, token estimate, document type, status | Preparation Service |
-| `ground_truth` | ws, sub, field | value, origin (`USER`, `OVERRIDE`), validation status, evidence location | Portal, Validation Agent |
+| `ground_truth` | ws, sub, field | value, origin (`USER`, `OVERRIDE`, `TRIAGE_CORRECTION`), validation status, evidence location, version | Portal, Validation Agent |
 | `knowledge_nodes` | ws, field, version | knowledge text | Validation Agent |
-| **GEPA prompt store** | LOB, field | current prompt for the GEPA instance (same shape as runtime) | Optimizer |
-| **Runtime prompt store** | LOB, field | frozen prompt read by the regular instance | Freeze only |
-| Optimizer records | see 10.14 | `optimization_runs`, `field_runs`, `candidates`, `reflections`, `reflection_prefixes`, `evaluations`, `broker_rounds`, `stage_screens`, `pareto_snapshots`, `gepa_state`, `run_events` | Optimizer |
-| `prompt_versions` | LOB, version | frozen prompt set, run ID, confirmed accuracy on all N per field, approver, time | Freeze |
+| `prompt_versions` | ws, field, version | text, status (13.1), parent, origin run, accuracy on all N, real-test history, approver, times | Optimizer, Portal |
+| Optimizer records | see 10.13 | `optimization_runs`, `field_runs`, `candidates`, `tester_answers`, `reflections`, `prompt_prefixes`, `stage_screens`, `pareto_snapshots`, `gepa_state`, `run_events` | Optimizer |
+| `real_tests` | ws, test | approved versions used, submissions, status, timings, fidelity agreement per field | Real Test Runner |
+| `real_test_results` | test, sub, field | agent value, agent reasoning, expected, pass or fail, clone ID | Real Test Runner |
+| `triage_cases` | test, sub, field | verdict, note, reviewer, routed to, repair request ID | Portal |
+| `repair_requests` | ws, request | fields, triaged cases, approved versions, Part 3 run ID, result | Portal, Optimizer |
+| Onboarding prompt store | LOB, field | approved prompt under real test | Real Test Runner |
+| Runtime prompt store | LOB, field | frozen prompt | Freeze only |
 
-## 15. State machines
+## 16. State machines
 
-### 15.1 Run
+### 16.1 Optimization run (Part 1 or Part 3)
 
 ```mermaid
 stateDiagram-v2
     [*] --> PREFLIGHT
     PREFLIGHT --> BLOCKED: preflight fails
     BLOCKED --> PREFLIGHT: user fixes inputs
-    PREFLIGHT --> SETUP: user clicks Optimize
+    PREFLIGHT --> SETUP: user starts run
     SETUP --> BASELINE
     BASELINE --> OPTIMIZING
     OPTIMIZING --> OPTIMIZING: GEPA instances iterate
-    OPTIMIZING --> CONFIRMING: every field stopped
+    OPTIMIZING --> COMPLETED: every field stopped
     OPTIMIZING --> FAILED: pipeline failure
     OPTIMIZING --> CANCELLED: user cancels
-    CONFIRMING --> COMPLETED
-    COMPLETED --> FROZEN: user freezes
-    FROZEN --> [*]
+    COMPLETED --> [*]
     FAILED --> [*]
     CANCELLED --> [*]
 ```
 
-### 15.2 Field (within a run)
+### 16.2 Field in a Part 1 run
 
 ```mermaid
 stateDiagram-v2
     [*] --> ACTIVE
-    ACTIVE --> ACTIVE: child rejected at gate or screen, or accepted
+    ACTIVE --> ACTIVE: child rejected or accepted
     ACTIVE --> DONE: a candidate reaches target on all N
     ACTIVE --> STALLED: no accepted candidate for PATIENCE iterations
     ACTIVE --> BUDGET: budget share used
-    DONE --> MET: confirmation reaches target
-    DONE --> BELOW_THRESHOLD: confirmation below target
-    STALLED --> MET: confirmation reaches target
-    STALLED --> BELOW_THRESHOLD: confirmation below target
-    BUDGET --> MET: confirmation reaches target
-    BUDGET --> BELOW_THRESHOLD: confirmation below target
+    DONE --> [*]
+    STALLED --> [*]
+    BUDGET --> [*]
 ```
 
-When a field stops, its GEPA instance ends. Its best prompt becomes its **resting prompt**: it is still extracted in every broker round (C2), but it gets no new candidates.
+`DONE` produces a `DRAFT` version that met the target. `STALLED` and `BUDGET` produce a `DRAFT` with its best score, flagged as below target (Q1).
 
-### 15.3 Ground-truth value
+### 16.3 Field in a Part 3 run
+
+```mermaid
+stateDiagram-v2
+    [*] --> PROTECTING: baseline on all N
+    PROTECTING --> REPRODUCING: protected set saved
+    REPRODUCING --> REPAIRING: some cases reproduced
+    REPRODUCING --> GAP_ONLY: no case reproduced
+    REPAIRING --> REPAIRED: all reproduced fixed, regression clean
+    REPAIRING --> PARTIAL: some fixed, plateau or budget
+    REPAIRING --> NOT_REPAIRED: nothing accepted
+    GAP_ONLY --> [*]
+    REPAIRED --> [*]
+    PARTIAL --> [*]
+    NOT_REPAIRED --> [*]
+```
+
+### 16.4 Prompt version
+
+```mermaid
+stateDiagram-v2
+    [*] --> DRAFT: Part 1 result
+    [*] --> CANDIDATE: Part 3 result
+    DRAFT --> APPROVED: user approves
+    CANDIDATE --> APPROVED: user approves
+    DRAFT --> REJECTED: user rejects
+    CANDIDATE --> REJECTED: user rejects
+    APPROVED --> SUPERSEDED: newer version approved
+    APPROVED --> FROZEN: user freezes after a real test
+    FROZEN --> [*]
+    REJECTED --> [*]
+    SUPERSEDED --> [*]
+```
+
+### 16.5 Triage case
+
+```mermaid
+stateDiagram-v2
+    [*] --> OPEN: real-test failure
+    OPEN --> PROMPT: verdict
+    OPEN --> CLASSIFICATION: verdict
+    OPEN --> CHUNKING: verdict
+    OPEN --> GT_WRONG: verdict
+    OPEN --> OTHER: verdict
+    PROMPT --> IN_REPAIR: added to repair request
+    IN_REPAIR --> FIXED: Part 3 fixed and real test passed
+    IN_REPAIR --> VERIFY_IN_PART_2: tester gap, fix not yet proven
+    VERIFY_IN_PART_2 --> FIXED: real test passed
+    VERIFY_IN_PART_2 --> OPEN: real test failed again
+    IN_REPAIR --> OPEN: not repaired
+    GT_WRONG --> CLOSED: GT corrected
+    CLASSIFICATION --> CLOSED: reported to agent owners
+    CHUNKING --> CLOSED: reported to agent owners
+    OTHER --> CLOSED: reported to agent owners
+    FIXED --> [*]
+    CLOSED --> [*]
+```
+
+### 16.6 Ground-truth value
 
 ```mermaid
 stateDiagram-v2
@@ -1086,141 +1280,154 @@ stateDiagram-v2
     ENTERED --> FLAGGED: validation agent disagrees
     FLAGGED --> CONFIRMED: user confirms original
     FLAGGED --> OVERRIDDEN: user enters new value
+    CONFIRMED --> OVERRIDDEN: triage GT_WRONG correction
     CONFIRMED --> [*]
     OVERRIDDEN --> [*]
 ```
 
-Only `CONFIRMED` and `OVERRIDDEN` values enter a run.
+Only `CONFIRMED` and `OVERRIDDEN` values are used for scoring.
 
-## 16. Failure handling
+## 17. Failure handling
 
-| Situation | Detected by | Action | Effect on score |
+| Situation | Detected by | Action | Effect |
 |---|---|---|---|
-| Duplicate completion event | Optimizer (clone ID already has a result) | Skip | None |
-| Stale event (old iteration or old run) | Optimizer (clone ID does not match the active round) | Skip and log | None |
-| Clone ID does not match the pattern | Optimizer | DLQ. **Option A:** skip quietly (intake runs share the output). | None |
-| Malformed completion event | Optimizer | DLQ | Submission `FAILED` if it can be identified |
-| Output JSON missing, empty, or invalid | Optimizer | Retry 3 times, then DLQ | Submission `FAILED` |
-| No event before timeout | Optimizer | Check Blob directly once. If there is no file: `FAILED`. No DLQ entry. | Submission `FAILED` |
-| Field missing from the output JSON | Optimizer | Count as wrong. Feedback says "missing". | Field wrong |
-| Reflection LLM error or rate limit | Optimizer | Retry with exponential backoff. If it still fails, the field keeps its current prompt for this iteration. | None |
-| Reflection input too large | Optimizer | Token guard (10.7) | None |
-| Failure rate > `OPTIMIZER_MAX_FAILURE_RATE` | Optimizer | Stop the run with `PIPELINE_FAILURE` | Run stops |
-| Optimizer restarts during a run | Optimizer | Restore each field's latest `gepa_state` and the evaluation cache from MongoDB, and resume every GEPA instance. Clone IDs make late events safe to ignore. | None |
-| One field's GEPA instance fails | Optimizer | That field becomes `FAILED` with the reason. The other instances and the broker continue. | That field only |
-| A broker round partly fails | Broker | Requests whose submissions failed get `FAILED` results. Each instance scores them as misses. | Misses for those submissions |
+| Tester call error or rate limit | Tester | Retry with exponential backoff, once more after that. Then a miss, not cached. | Miss for that pair |
+| Tester answer not in the expected format | Tester | One repair request to the LLM, then a miss | Miss |
+| Tester error rate > `OPTIMIZER_MAX_FAILURE_RATE` | Optimizer | Stop the run with `PIPELINE_FAILURE` | Run stops |
+| Reflection error or rate limit | Reflection Gateway | Retry with backoff. If it still fails, GEPA skips proposing in that iteration. | None |
+| Reflection input too large | Adapter | Token guard (10.6) | None |
+| New prompt fails code checks after one repair | Adapter | Discarded before any tester call; recorded as `discarded_by_checks` | None |
+| One field's GEPA instance fails | Optimizer | That field becomes `FAILED` with the reason. Other fields continue. | That field only |
+| Optimizer restarts during a run | Optimizer | Restore each field's latest `gepa_state` and the `tester_answers` cache from MongoDB, and resume | None |
 | MongoDB write fails | Optimizer | Retry with backoff. If it still fails, pause the run: no step continues without its record. | Run paused |
-| Preparation (ADI) fails for a document | Preparation Service | Retry, then status `FAILED`. Preflight blocks the run. | Run blocked |
+| Preparation (ADI) fails for a document | Preparation Service | Retry, then `FAILED`. Preflight blocks the run. | Run blocked |
+| Real-test event problems | Real Test Runner | See 11.5 | Pipeline failures shown apart from prompt failures |
+| A triaged case's submission has no markdown | Optimizer | Prepare it first (Phase A). Until then, the Part 3 run is blocked. | Run blocked |
 
-`FAILED` submissions count as wrong for every field in that round, and they are reported separately in the portal. "The prompt is wrong" and "the pipeline failed" are different problems.
+## 18. Observability
 
-## 17. Observability
-
-**Correlation:** every log line and trace carries `workspace_id`, `run_id`, `iteration`, `phase`, and, where relevant, `clone_id` and `field`.
-
-**Metrics**
+**Correlation:** every log line and trace carries `workspace_id`, `run_id` (or `test_id`), `part`, `field`, `iteration`, and, where relevant, `submission_id`, `prompt_hash`, or `clone_id`.
 
 | Metric | Why |
 |---|---|
 | Per-field best score on all N, by iteration | Progress, plateau detection |
-| Acceptance rate per field | Is reflection producing useful candidates? |
-| Extraction round duration (p50, p95), failures, timeouts | Pipeline health |
-| Extraction runs used vs budget | Cost control |
-| Reflection calls, tokens in and out, examples dropped by the token guard | LLM cost, context pressure |
-| DLQ message count | Alert on any message |
-| ADI calls by the optimizer | Must always be **0** (S3) |
-| **Prompt cache hit rate** (`cached_tokens` ÷ input tokens) per run, iteration, caller, shard | Confirms that caching works (S8). Alert if it drops below an agreed level. |
-| Uncached input tokens per iteration | The real LLM cost driver |
-| Context-mode fallbacks (`shared` → `minimal`) | Shows when the minibatch is too large to share |
-| Requests answered from the evaluation cache | Savings from 10.8 |
-| **Broker merge ratio** (field-submission results delivered ÷ triggers) | Shows how much fields share extraction. 2 fields with aligned minibatches give close to 2. |
-| Screen outcomes per stage (rejected at stage 1, 2, 3, accepted) | Shows how much the stepped screen saves |
-| Wall-clock time per field iteration, split by step (parent, reflection, child, each screen stage) and broker wait | Finds the slowest step (S7) |
-| Iterations and cost to reach the threshold, per field | The main efficiency measure across runs and LOBs |
+| Acceptance rate per field; screen outcomes per stage | Is reflection useful? How much does the screen save? |
+| Tester calls and reflection calls used vs budget | Cost control |
+| **Prompt cache hit rate** (`cached_tokens` ÷ input tokens) per run, field, caller, shard | Confirms caching works (S10) |
+| Uncached input tokens per run | The real LLM cost driver |
+| Tester answers served from the cache | Savings from 10.7 |
+| Wall-clock per field iteration, split by step | Finds the slowest step (S9) |
+| ADI calls by the optimizer, extraction-agent calls by the optimizer | Must always be **0** (S3, S4) |
+| **Tester–agent agreement** per field (9.5) | Is Part 1's 95% a good predictor of real behaviour? |
+| Tester gaps per Part 3 run | Where the tester cannot see real failures |
+| Triage verdicts by cause, per LOB | How many failures are prompt problems vs agent problems |
+| Part 3 outcomes: repaired, partial, not repaired, gap only | Repair effectiveness |
+| Iterations, calls, and cost to reach the target, per field | The main efficiency measure across LOBs |
 
-**Portal progress view:** per field, the current, best, and baseline score, a sparkline of validation scores, the status, and the number of accepted candidates. For the run: iteration, budget used, estimated cost, and failures.
+**Portal progress view (Part 1 and Part 3):** per field, current, best, and baseline score, a score history line, status, accepted candidates, and cost so far. Part 3 adds fixed, still failing, gap, and protected cases broken (must be 0).
 
-## 18. Preflight check and canary
+## 19. Preflight check
 
-The **Optimize** button is enabled only when the preflight passes. Run it on demand and before every run. [Proposed]
+**Part 1** (Optimize enabled only when all pass)
 
 | Check | Fails when |
 |---|---|
 | GT complete | A GT value is not `CONFIRMED` or `OVERRIDDEN` |
 | Documents prepared | A document's manifest status is not `READY` |
 | Field coverage | A field is present in fewer than `OPTIMIZER_MIN_FIELD_PRESENCE` of the N submissions |
-| GEPA hooks | The pinned GEPA version does not support a hook listed in 10.2 (Q18) |
 | Seed prompts | A field has no seed prompt (Q3) |
 | Knowledge nodes | A field has no knowledge node |
-| Non-prod guard | Any configured resource is not on the non-prod allow-list |
-| Connectivity | Kafka, Schema Registry, MongoDB, Blob, or the reflection LLM is unreachable |
-| No active run | The workspace already has a run in `SETUP`, `BASELINE`, `OPTIMIZING`, or `CONFIRMING` |
-| **Canary** | One submission sent through the extraction round trip (Section 9) does not come back within the timeout, or its output does not parse |
-| **Reflection fit** (full mode) | The largest single example for a field exceeds `OPTIMIZER_REFLECTION_MAX_TOKENS`. This is a warning, not a block. |
+| GEPA hooks | The pinned GEPA version lacks a hook listed in 10.2 (Q18) |
+| Non-prod guard | A configured resource is not on the non-prod allow-list, or Kafka settings are present in the optimizer |
+| Connectivity | MongoDB, Blob, or Azure OpenAI is unreachable |
+| No active run | The workspace already has a run in `SETUP`, `BASELINE`, or `OPTIMIZING` |
+| **Tester canary** | One tester call on one submission fails, or its answer does not parse |
+| Reflection fit (full mode) | The largest single example exceeds `OPTIMIZER_REFLECTION_MAX_TOKENS`. A warning, not a block. |
 
-The canary catches configuration problems (topic names, schema, output path, clone ID format) before any budget is spent. `OPTIMIZER_DRY_RUN=true` runs the preflight and setup with no triggers.
+**Part 3** adds: every field in the repair request has an `APPROVED` version; every case has verdict `PROMPT`; every case's submission has prepared markdown.
 
-## 19. Acceptance scenarios
+**Real test** checks: every selected field has an `APPROVED` version; no other real test for the LOB is running; one canary submission completes the round trip (11.2).
+
+`OPTIMIZER_DRY_RUN=true` runs preflight and setup with no LLM calls.
+
+## 20. Acceptance scenarios
 
 Use these as end-to-end tests.
 
-1. **ADI once.** Given 5 prepared submissions, when a run completes 10 iterations, then the optimizer made **0** ADI calls, and the manifest shows exactly one conversion per document.
-2. **Full markdown flag.** Given `OPTIMIZER_USE_FULL_MARKDOWNS=true`, when a field fails on a submission, then the reflection input contains the **complete** markdown of that submission's source documents, byte for byte. Given `false`, then it contains excerpts. If the GT value is not found, the full source documents are sent for that submission.
-3. **Token guard.** Given full mode and examples larger than the limit, when reflection runs, then examples are dropped whole and no document is cut.
-4. **All N, no split.** Given N submissions, then the baseline and the final confirmation each trigger exactly N submissions, and every submission can appear in a minibatch.
-5. **Stale event.** Given a completion event from broker round 3 that arrives during round 4, then it is ignored, and the iteration-4 scores are unchanged.
-6. **Duplicate event.** Given the same completion event delivered twice, then the submission is scored once.
-7. **Lost event.** Given an output JSON with no completion event, then after the timeout the optimizer finds the file in Blob and scores it.
-8. **Mid-run GT edit.** Given a user overrides a GT value during a run, then the running scores are unchanged, and the next run uses the new value.
-9. **Prompt isolation.** Given a run in progress, then the runtime prompt store is unchanged until the freeze.
-10. **Non-prod guard.** Given a production endpoint in the configuration, then the optimizer refuses to start.
-11. **Best, not last.** Given a field whose last accepted candidate scores lower on all N than an earlier one, then the final confirmation uses the earlier, better prompt.
-12. **Freeze versioning.** Given a freeze, then a new prompt version exists with run ID, confirmed accuracy on all N per field, approver, and time, and the previous version is kept.
-13. **Restart from MongoDB.** Given the optimizer is killed mid-run, when it restarts on a fresh machine, then every field's GEPA instance resumes from its latest `gepa_state` in MongoDB, with the same evaluation order and Pareto frontier.
-14. **Broker merge.** Given 2 fields and a minibatch of 10 that is the same in both instances, when both children are evaluated, then the broker sends **10** triggers (not 20), and each JSON scores both fields.
-15. **Stable prefix.** Given `shared` mode, when two fields reflect on the same minibatch, then their L1+L2 parts are byte-identical, and no run ID, clone ID, iteration number, or timestamp appears in L1 or L2.
-16. **Cache hits.** Given a shard of 10 field calls with warm-up, then calls 2–10 report `cached_tokens` covering at least the L1+L2 length (allowing for the provider's cache granularity).
-17. **Shard limit.** Given 30 failing fields and a shard size of 10, then reflection uses 3 cache keys, and no key receives more than 10 requests in the burst.
-18. **Validation caching.** Given one submission and 20 fields, when the validation agent runs, then calls 2–20 read the submission markdown from cache.
-19. **Skip known results.** Given every requested (field, prompt, submission) is already in the evaluation cache, then the broker publishes **no** triggers.
-20. **Stepped screen, nested.** Given N = 100 and a child that passes stage 1, when it moves to stage 2, then only submissions 26–50 of the evaluation order (minus any already cached) are triggered.
-21. **Early reject.** Given a child that trails its parent on the 25 stage-1 submissions, then it is rejected, and no stage-2 submission is triggered.
-22. **Native full evaluation is free.** Given a child that passes stage 4, when GEPA runs its own full evaluation, then the broker answers every submission from the cache and publishes no triggers.
-23. **One prompt per field per round.** Given two requests in the merge window that need different prompts for the same field, then they go to different broker rounds.
-24. **Real budget.** Given `OPTIMIZER_MAX_EXTRACTION_RUNS=500`, then the run stops after 500 real triggers, counting screen stages, even though GEPA's own counter is far lower or higher.
-25. **Nothing on local disk.** Given a completed run, then every candidate (including discarded and rejected ones), reflection, evaluation, stage result, Pareto snapshot, and event is in MongoDB, and no run file remains on local disk.
+**Optimizer boundaries**
+1. **No agent, no Kafka.** Given a complete Part 1 and Part 3 run, then the optimizer made **0** extraction-agent triggers, published **0** Kafka messages, and made **0** ADI calls.
+2. **Markdown once.** Given a run, then every markdown file was read from Blob once at setup and never again.
+3. **Nothing on local disk.** Given a completed run, then every candidate (discarded and rejected included), tester answer, reflection, stage result, Pareto snapshot, GEPA state, and event is in MongoDB, and no run file remains on local disk.
+4. **Restart from MongoDB.** Given the optimizer is killed mid-run, when it restarts on a fresh machine, then every field's GEPA instance resumes from its latest `gepa_state` with the same evaluation order and frontier.
+5. **Non-prod guard.** Given a production endpoint, or Kafka settings in the optimizer's environment, then the optimizer refuses to start.
 
-## 20. Left to the builder
+**Part 1**
+6. **Target on all N.** Given N = 100 and a target of 95%, then a field is `DONE` only when a candidate has ≥ 95 correct tester answers on all 100.
+7. **Fields independent and parallel.** Given 2 fields, then 2 GEPA instances run at the same time, and a field that reaches its target stops while the other continues.
+8. **Stepped screen, nested.** Given a child that passes stage 1 (25), when it moves to stage 2, then only submissions 26–50 of the evaluation order, minus cached ones, are tested.
+9. **Early reject.** Given a child that trails its parent on the stage-1 set, then it is rejected and no stage-2 submission is tested.
+10. **Native full evaluation is free.** Given a child that passes stage 4, when GEPA runs its own full evaluation, then every answer comes from the cache and no tester call is made.
+11. **Real budget.** Given `OPTIMIZER_MAX_TESTER_CALLS=500`, then the run stops after 500 tester calls sent to Azure OpenAI, whatever GEPA's own counter says.
+12. **Best, not last.** Given a field whose last accepted candidate scores lower on all N than an earlier one, then the `DRAFT` version holds the earlier, better prompt.
+
+**Tester and caching**
+13. **Tester mirrors the agent.** Given `OPTIMIZER_TESTER_DOC_SCOPE=source_types`, then a tester call for a field contains only documents of that field's source types, whole, in the fixed order.
+14. **Stable prefix.** Given two candidates for the same field and submission, then their tester calls share a byte-identical L1+L2, and no run ID, timestamp, or candidate text appears in it.
+15. **Cache hits.** Given a shard of 10 tester calls on one submission with warm-up, then calls 2–10 report `cached_tokens` covering at least the L1+L2 length (allowing for the provider's granularity).
+16. **Full markdown flag.** Given `OPTIMIZER_USE_FULL_MARKDOWNS=true`, then reflection input contains the complete markdown of the failing submissions' documents; given `false`, excerpts, falling back to full source documents when the GT value is not found.
+17. **Token guard.** Given examples larger than the limit, then examples are dropped whole and no document is cut.
+
+**Part 2 and triage**
+18. **Approved only.** Given a `DRAFT` version, then the user cannot start a real test with it.
+19. **User-selected only.** Given a real test on 5 selected submissions, then exactly 5 triggers are published.
+20. **Value and reasoning stored.** Given a real test, then every field result has the agent's value, reasoning, expected value, and pass or fail.
+21. **Fidelity check.** Given a real test, then the tester runs the same approved prompts on the same submissions and the agreement per field is saved.
+22. **Only prompt problems repaired.** Given triage verdicts `PROMPT`, `CLASSIFICATION`, and `GT_WRONG`, then the repair request contains only the `PROMPT` case, and the `GT_WRONG` case updates the ground truth.
+
+**Part 3**
+23. **Starts from approved.** Given a repair request, then each affected field's GEPA instance is seeded with its current `APPROVED` version, and unaffected fields have no instance.
+24. **Protected set.** Given the approved prompt gets 97 of 100 right with the tester, then those 97 submissions are protected, and any candidate that breaks one of them is rejected at the stage where the break appears.
+25. **Reproduce and gap.** Given 3 triaged cases of which the tester gets 1 right, then 2 are `REPRODUCED` and 1 is a `TESTER_GAP`, and the gap case is listed as "verify in Part 2" in the report.
+26. **Agent reasoning in reflection.** Given triaged cases, then every reflection call for that field includes the agent's value and reasoning for all of them.
+27. **Minibatch includes reproduced cases.** Given 2 reproduced cases and a minibatch of 10, then every Part 3 minibatch for that field contains both.
+28. **Candidate needs approval.** Given a successful Part 3 run, then the result is a `CANDIDATE` version, and the onboarding prompt store is unchanged until the user approves it.
+
+**Freeze**
+29. **Freeze rules.** Given an `APPROVED` set with at least one completed real test, when the user freezes it, then a new versioned record exists in the runtime prompt store with scores, real-test history, approver, and time, and earlier frozen sets are kept.
+
+## 21. Left to the builder
 
 - Language, framework, and service structure of each component.
-- Exact MongoDB schemas and indexes, and exact Kafka message schemas (the fields are listed above).
-- Normalization rules per field type (dates, money, names, numbers, empty values).
-- The reflection prompt template. It must use the inputs in 10.7.
+- Exact MongoDB schemas and indexes; exact Kafka message schemas (fields are listed above).
+- Normalization rules per field type (dates, money, names, numbers, empty values). One shared library for the tester and the Real Test Runner.
+- The reflection prompt template. It must use the inputs in 10.6.
+- The tester wrapper, as close to the agent's as can be learned (Q20).
+- The triage screen and the optional triage assistant.
 - The portal UI design.
 - Retention jobs, dashboards, and alert routing.
 - How the Portal triggers the Preparation Service and the Validation Agent (direct call, queue, or Kafka).
 
-## 21. Open questions
+## 22. Open questions
 
 | # | Question | Blocks |
 |---|---|---|
-| D1 | One shared non-prod extraction deployment (A) or a separate GEPA deployment (B)? | Topology, DLQ rule, prompt isolation |
-| Q1 | When a field stays below 95% after the budget: rerun with more GT, accept a lower score, or escalate? | End of the flow, the "no engineer" goal |
-| Q2 | Is Optimize only manual (proposed), or also automatic after validation? | Portal flow |
-| Q3 | Where do seed prompts come from: generated from hint and knowledge node, or a template? | Run setup, preflight |
+| D1 | Real tests on a dedicated onboarding extraction instance (assumed) or on the shared non-prod instance? | Real-test isolation from QA |
+| Q1 | When a field stays below 95% in Part 1 after the budget: add GT and rerun, accept a lower score, or escalate? | End of Part 1, the "no engineer" goal |
+| Q3 | Where do seed prompts come from: generated from the hint and knowledge node, or a template? | Part 1 setup |
 | Q4 | `OPTIMIZER_MIN_FIELD_PRESENCE`: how many of the N submissions must contain a field for 95% to be meaningful? | Preflight |
-| Q5 | Exact Blob layout that the extraction agent reads and writes. Does the output path contain the submission ID? | Clone copies, correlation |
-| Q6 | Does the extraction agent need intake data from outside Blob, or check the submission ID format? | Clone IDs |
-| Q7 | Are the input topic, prompt store target, and output container configurable in the extraction agent? | Option B |
-| Q8 | Are prompt records keyed by LOB and field? | Parallel runs for different workspaces |
-| Q9 | Does the extraction agent cache prompts in memory? For how long? | Each candidate must be used in its round |
-| Q10 | Should a classification check on the GT submissions run in preflight? | Misclassification looks like a prompt failure |
-| Q11 | Are fields fully independent, or does any post-processing combine fields? | Per-field accept or reject, evaluation cache |
-| Q12 | Budget per run: iterations, extraction runs, cost | Defaults in Section 11 |
-| Q13 | Minibatch sampling: uniform, or weighted toward current failures? | Section 10.4 |
-| Q14 | Spike results (10.13): which API caches on GPT-5.4, is 24h retention supported, what shard size holds the hit rate? | Reflection client settings |
-| Q15 | Deployment type for GPT-5.4: Standard or Provisioned? | Cache discount, rate limits, `OPTIMIZER_REFLECTION_CONCURRENCY` |
-| Q16 | Does the full minibatch (8 submissions of full markdown) fit in GPT-5.4's context window for typical LOBs? | Whether `shared` mode is the usual case |
-| Q17 | Stage rule: `not_worse` (keeps ties for GEPA's Pareto frontier) or `strictly_better`? | Section 10.5 |
-| Q18 | Does the pinned GEPA version support every hook in 10.2: custom adapter with `propose_new_texts`, `acceptance_criterion`, `stop_callbacks`, `callbacks`, shared seeded sampler? | Feasibility of the native design |
-| Q19 | Can the pinned GEPA version resume from state restored from MongoDB, or does it need a run directory? If it needs one, is a temporary directory rebuilt from MongoDB at resume time acceptable? | Section 10.14, restart |
+| Q5 | Exact Blob layout the extraction agent reads and writes. Does the output path contain the submission ID? | Real tests |
+| Q6 | Does the agent need intake data from outside Blob, or check the submission ID format? | Clone IDs |
+| Q7 | Are the input topic, prompt store target, and output container configurable in the agent? | Dedicated onboarding instance |
+| Q8 | Are prompt records keyed by LOB and field? | Parallel real tests for different LOBs |
+| Q9 | Does the agent cache prompts in memory? For how long? | A real test must use the approved prompts it wrote |
+| Q11 | Are fields fully independent in the agent, or does post-processing combine them? | Per-field optimization |
+| Q13 | Part 1 minibatch sampling: uniform, or weighted toward current failures? | 10.4 |
+| Q14 | Spike results (10.14): which API caches on GPT-5.4, is 24h retention supported, what shard size holds the hit rate? | Tester and reflection clients |
+| Q15 | GPT-5.4 deployment type: Standard or Provisioned? | Cache discount, rate limits, concurrency |
+| Q16 | Do a minibatch's documents fit in the context window for `shared` reflection mode, for typical LOBs? | 10.6 |
+| Q17 | Stage rule in Part 1: `not_worse` (keeps ties for the Pareto frontier) or `strictly_better`? | 10.5 |
+| Q18 | Does the pinned GEPA version support every hook in 10.2: adapter with `propose_new_texts`, `acceptance_criterion`, `stop_callbacks`, `callbacks`, custom `batch_sampler`? | The native design |
+| Q19 | Can the pinned GEPA version resume from state restored from MongoDB, or does it need a temporary directory rebuilt from MongoDB? | Restart |
+| Q20 | What model, settings, wrapper, and prompt order does the agent use for field extraction? | Tester fidelity (9.2, 9.3) |
+| Q21 | The exact JSON shape of the agent's output: where are each field's value and reasoning? | Real Test Runner parser |
+| Q22 | Can real tests include submissions outside the N (new uploads)? If yes, do they need ground truth before the test? | Part 2 selection, Part 3 reproduction |
