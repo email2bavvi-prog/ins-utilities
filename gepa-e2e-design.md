@@ -1,4 +1,4 @@
-# LOB Self-Service Onboarding with GEPA Prompt Optimization_1
+# LOB Self-Service Onboarding with GEPA Prompt Optimization
 
 **Design specification for the coding agent**
 
