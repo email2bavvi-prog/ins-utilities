@@ -1,0 +1,26 @@
+# Core
+azure-ai-documentintelligence>=1.0.2   # ADI prebuilt-layout (API 2024-11-30)
+azure-core>=1.30
+lxml>=5.0                              # DOCX / PPTX / XLSX XML (markers, anchors)
+pillow>=10.0                           # image decoding, normalization, padding/downscaling
+numpy>=1.26                            # perceptual hash (DCT)
+pymupdf>=1.24                          # PDF checks, page-range splitting, image-batch PDFs, figure crops
+python-dotenv>=1.0                     # loads .env
+charset-normalizer>=3.0                # CSV / TXT / HTML encoding detection
+
+# Email and embedded objects
+extract-msg>=0.48                      # Outlook .msg
+olefile>=0.47                          # payloads of OLE embeddings (.bin) in Office files
+
+# Optional
+azure-identity>=1.17                   # AZURE_DI_USE_ENTRA_ID=true
+langchain-openai>=1.0                  # VISION_ENABLED=true (ChatOpenAI, Responses API)
+langchain-core>=1.0
+pydantic>=2.0
+
+# Tests (pytest adi_doc2md.py)
+pytest>=8.0
+openpyxl>=3.1
+
+# Not a pip package: LibreOffice (soffice) for .doc .xls .ppt .rtf .odt .ods .odp .xlsm .xlsb and EMF/WMF images.
+#   macOS: brew install --cask libreoffice     Debian/Ubuntu: apt-get install libreoffice-core libreoffice-writer libreoffice-calc libreoffice-impress
